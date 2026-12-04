@@ -1,0 +1,10 @@
+﻿.venv/
+__pycache__/
+*.pyc
+input/
+work/
+third_party/
+*.mp4
+*.mkv
+*.mov
+*.avi
