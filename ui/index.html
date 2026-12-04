@@ -25,7 +25,6 @@
     <button data-key="1"><kbd>1</kbd>Left</button>
     <button data-key="2"><kbd>2</kbd>Center</button>
     <button data-key="3"><kbd>3</kbd>Right</button>
-    <button data-key="4"><kbd>4</kbd>Split stack</button>
     <button data-key="5"><kbd>5</kbd>Blur fit</button>
     <button data-key=" "><kbd>Space</kbd>Approve as-is</button>
   </div>
@@ -36,7 +35,7 @@
   const byId = id => document.getElementById(id);
   const preview = byId('preview');
   const choices = {1:['crop',.25], 2:['crop',.5], 3:['crop',.75],
-                   4:['split_stack',.5], 5:['blur_fit',.5], ' ':['approve',.5]};
+                   5:['blur_fit',.5], ' ':['approve',.5]};
   let current, saving = false;
   const path = ({video,id}) => encodeURIComponent(video) + '/' + id;
   const reasons = {LOW_CONF:'Low confidence', WIDE_TWO_SHOT:'Wide two-shot',

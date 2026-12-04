@@ -10,11 +10,11 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 from pipeline.media import read, save
-from pipeline.render import crop_left
+from pipeline.geometry import framing_boxes
 
 
 class Edit(BaseModel):
-    action: Literal["approve", "crop", "split_stack", "blur_fit"]
+    action: Literal["approve", "crop", "blur_fit"]
     x: float = Field(default=.5, ge=0, le=1)
 
 
@@ -61,14 +61,10 @@ def create_app(plan_paths):
                 if not ok:
                     raise HTTPException(422, f"Cannot decode frame {frame_number}")
                 image = cv2.resize(frame, (ow, oh), interpolation=cv2.INTER_AREA)
-                points = entry.get("keyframes", [])
-                center = (np.interp(frame_number, [p[0] for p in points], [p[1] for p in points])
-                          if points else entry["x"])
-                x = crop_left(center, plan["width"], plan["crop_w"])
-                top = plan["active_y"]
-                cv2.rectangle(image, (round(x*scale), round(top*scale)),
-                              (round((x+plan["crop_w"])*scale)-1,
-                               round((top+plan["active_h"])*scale)-1), (90, 220, 250), 2)
+                for x,y,w,h in framing_boxes(plan,entry,frame_number):
+                    y+=plan["active_y"]
+                    cv2.rectangle(image,(round(x*scale),round(y*scale)),
+                                  (round((x+w)*scale)-1,round((y+h)*scale)-1),(90,220,250),2)
                 images.append(image)
         finally:
             capture.release()
@@ -85,7 +81,10 @@ def create_app(plan_paths):
             if change.action != "approve":
                 entry.update(mode=change.action, x=change.x)
                 entry.pop("keyframes", None)
+                if plan.get("version",1)>=3:
+                    entry.update(source="manual_web",interpolation="static")
             entry["needs_review"] = False
+            entry["approved"] = True
             save(path, plan)
         return {"saved": True}
 

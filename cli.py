@@ -11,8 +11,11 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
 
 
 def current_plan(work):
+    canonical = work / "reframe_plan.json"
+    if canonical.is_file() and read(canonical).get("version",1)>=3:
+        return canonical
     plan = work / "reframe_plan_v2.json"
-    return plan if plan.is_file() else work / "reframe_plan.json"
+    return plan if plan.is_file() else canonical
 
 
 def inputs(path):
@@ -42,7 +45,7 @@ def timed(timings, name, step, *args):
 def run(source, options):
     work = Path("work") / source.stem
     work.mkdir(parents=True, exist_ok=True)
-    plan_path = work / "reframe_plan_v2.json"
+    plan_path = work / "reframe_plan.json"
     timings = {}
     if options.render_only:
         plan = read(current_plan(work))
@@ -52,7 +55,9 @@ def run(source, options):
         import torch
         from pipeline.analyze import analyze
         from pipeline.director import direct
+        from pipeline.intelligence import inspect
         from pipeline.planner import plan as make_plan
+        from pipeline.qc import audit
         from pipeline.shots import detect
 
         if not torch.cuda.is_available():
@@ -64,12 +69,24 @@ def run(source, options):
             meta = timed(timings, "shot_detection", detect, source, options.start,
                          options.duration, Path(temp))
             tracks = timed(timings, "tracking_asd", analyze, meta, Path(temp))
-            save(work / "tracks_v2.json", tracks)
+            timed(timings, "visual_intelligence", inspect, tracks, Path(temp), timings)
             torch.cuda.empty_cache()
-            timed(timings, "vlm_director", direct, tracks, Path(temp), work / "director_v2.log",
+            timed(timings, "vlm_director", direct, tracks, Path(temp), work / "director_v3.log",
                   options.director_endpoint, options.director_model)
-            save(work / "tracks_v2.json", tracks)
+            save(work / "tracks_v3.json", tracks)
             plan = timed(timings, "planning", make_plan, tracks)
+            qc = timed(timings, "qc_audit", audit, plan, tracks)
+            save(work / "qc_report.json", qc)
+            if plan_path.is_file():
+                prior = read(plan_path)
+                if prior.get("version",1)<3 and not (work/"reframe_plan_v1.json").is_file():
+                    save(work/"reframe_plan_v1.json",prior)
+                elif any(e.get("source")=="manual_ui" or e.get("approved")
+                         for e in prior["entries"]):
+                    from time import time_ns
+
+                    save(work/f"reframe_plan_edit_backup_{time_ns()}.json",prior)
+            save(work / "reframe_plan_ai.json", plan)
             save(plan_path, plan)
         timings["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated()/2**20, 1)
     flags = [entry for entry in plan["entries"] if entry["needs_review"]]
@@ -79,14 +96,23 @@ def run(source, options):
     if plan.get("version", 1) >= 2:
         report["director"] = plan.get("director_summary")
         report["analysis"] = plan.get("analysis_timings")
+    version = plan.get("version",1)
+    if version>=3:
+        report["shot_decode"] = plan.get("shot_decode")
+        report["shot_decode_seconds"] = plan.get("shot_decode_seconds")
+        report["proxy_decode"] = plan.get("proxy_decode")
+        if (work/"qc_report.json").is_file():
+            report["qc"] = read(work/"qc_report.json")["breakdown"]
     if not options.analyze_only:
         from pipeline.render import render
 
-        output = work / ("vertical_v2.mp4" if plan.get("version", 1) >= 2 else "vertical.mp4")
-        timed(timings, "rendering", render, plan, output)
+        output = work / (f"vertical_v{version}.mp4" if version>=2 else "vertical.mp4")
+        quality = "lossless" if options.lossless else options.quality
+        timed(timings, "rendering", lambda:render(plan,output,options.normalize_audio,quality=quality))
+        report["quality"] = quality
         report["output"] = str(output)
     print(json.dumps(report, indent=2), flush=True)
-    save(work / ("run_report_v2.json" if plan.get("version", 1) >= 2 else "run_report.json"), report)
+    save(work / (f"run_report_v{version}.json" if version>=2 else "run_report.json"), report)
 
 
 def main():
@@ -94,6 +120,9 @@ def main():
     parser.add_argument("--input", type=Path, default=Path("input"), help="Video file or batch folder")
     parser.add_argument("--start", type=float, default=0)
     parser.add_argument("--duration", type=float)
+    parser.add_argument("--normalize-audio",action="store_true",help="Encode normalized AAC at -16 LUFS")
+    parser.add_argument("--quality",choices=("mezzanine","high"),default="mezzanine")
+    parser.add_argument("--lossless",action="store_true",help="Export literal lossless RGB H.264")
     parser.add_argument("--director-endpoint", help="Alternate loopback OpenAI-compatible VLM server")
     parser.add_argument("--director-model", default="Qwen3-VL-8B-Instruct",
                         help="Model name for an alternate director server")
@@ -101,24 +130,38 @@ def main():
     modes.add_argument("--analyze-only", action="store_true")
     modes.add_argument("--render-only", action="store_true")
     modes.add_argument("--serve-ui", action="store_true")
+    modes.add_argument("--studio", action="store_true")
     options = parser.parse_args()
     if options.start < 0 or (options.duration is not None and options.duration <= 0):
         parser.error("Start must be nonnegative and duration must be positive")
-    if (options.render_only or options.serve_ui) and (options.start or options.duration is not None):
+    if (options.render_only or options.serve_ui or options.studio) and (options.start or options.duration is not None):
         parser.error("The existing plan defines the time range")
     try:
         sources = inputs(options.input)
     except ValueError as exc:
         parser.error(str(exc))
+    if options.studio:
+        from studio.launcher import launch
+
+        if len(sources)!=1:
+            parser.error("Select one source video for Studio")
+        path = Path("work")/sources[0].stem/"reframe_plan.json"
+        if not path.is_file() or read(path).get("version",1)<3:
+            parser.error("Run v3 analysis before opening Studio")
+        launch(path)
+        return
     if options.serve_ui:
         import uvicorn
-        from ui.app import create_app
+        from studio.launcher import require_build
+        from studio.server import create_app
 
-        plans = [current_plan(Path("work") / source.stem) for source in sources]
-        plans = [path for path in plans if path.is_file()]
-        if not plans:
-            parser.error("No saved plans for the selected sources")
-        uvicorn.run(create_app(plans), host="0.0.0.0", port=8000)
+        if len(sources)!=1:
+            parser.error("Select one source video for Studio")
+        path=Path("work")/sources[0].stem/"reframe_plan.json"
+        if not path.is_file() or read(path).get("version",1)<3:
+            parser.error("Run analysis before serving Studio")
+        require_build()
+        uvicorn.run(create_app(path),host="0.0.0.0",port=8000)
         return
     config = Path("third_party/runtime/ultralytics")
     config.mkdir(parents=True, exist_ok=True)

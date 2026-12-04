@@ -3,7 +3,6 @@ import json
 import os
 import socket
 import subprocess
-from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
@@ -16,7 +15,8 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .analyze import ASD_THRESHOLD
+from .intelligence import sampled_frames
+from .subjects import candidate_groups, choose, rank
 
 MODEL_NAME = "Qwen3-VL-8B-Instruct"
 MODEL_DIR = Path("third_party/models/qwen3-vl")
@@ -28,11 +28,12 @@ SIGNED_SERVER = Path("third_party/runtime/ollama/lib/ollama/llama-server.exe")
 class Direction(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     shot_intent: Literal["dialogue_speaker", "silent_reaction", "action_focus",
-                         "two_shot_split", "establishing_wide", "title_card"]
-    selected_subject_id: int | None
+                         "group_wide", "establishing_wide", "title_or_text"]
+    selected_track_id: int | None
     gaze_direction: Literal["left", "center", "right"]
-    layout: Literal["crop", "split_stack", "blur_fit"]
+    layout: Literal["crop", "blur_fit"]
     confidence: float = Field(ge=0, le=1)
+    reason: str = Field(min_length=1, max_length=200)
 
 
 def request(base, path, payload=None, timeout=120):
@@ -103,7 +104,7 @@ def inference_backend(log_path, endpoint, model_name):
     with local_server(log_path, endpoint, model_name) as (base, model):
         def complete(messages, schema):
             return request(base, "/v1/chat/completions", {
-                "model": model, "temperature": 0, "max_tokens": 180,
+                "model": model, "temperature": 0, "max_tokens": 220,
                 "response_format": {"type": "json_schema", "json_schema": {
                     "name": "shot_direction", "strict": True, "schema": schema}},
                 "messages": messages})
@@ -112,118 +113,113 @@ def inference_backend(log_path, endpoint, model_name):
 
 
 def contact_sheet(capture, shot, proxy_count):
-    first, stop = shot["proxy_samples"]
-    span = max(0, stop-first-1)
-    samples = [round(span*f) for f in (.25, .50, .75)]
-    groups = defaultdict(list)
-    kind = "face" if shot["faces"] else "object"
-    for detection in shot["faces"] or shot["objects"]:
-        groups[detection["id"]].append(detection)
-    ranked = sorted(groups, key=lambda ident: (len(groups[ident]),
-                    max(d["score"] for d in groups[ident])), reverse=True)
-    matches = {}
-    for ident in ranked:
-        nearest = [min(groups[ident], key=lambda d: abs(d["sample"]-sample)) for sample in samples]
-        if any(abs(d["sample"]-sample) <= 4 for sample, d in zip(samples, nearest)):
-            matches[ident] = nearest
-        if len(matches) == 6:
+    frames = sampled_frames(capture, shot, proxy_count)
+    groups = candidate_groups(shot)
+    ordered = sorted(groups, key=lambda key:rank(shot,key,groups[key]),reverse=True)
+    matches, telemetry = {}, {}
+    for key in ordered:
+        track = groups[key]
+        nearest = [min(track,key=lambda d:abs(d["sample"]-sample)) for sample,_ in frames]
+        if not any(abs(d["sample"]-sample)<=4 for d,(sample,_) in zip(nearest,frames)):
+            continue
+        # Avoid a second label for a person already represented by a tracked face.
+        if key[0]=="objects" and track[0].get("class_id")==0 and any(
+                ref[0]=="faces" and abs(np.median([d["x"] for d in matches[ref]]) -
+                                         np.median([d["x"] for d in nearest])) < .055 for ref in matches):
+            continue
+        matches[key] = nearest
+        if len(matches)==6:
             break
-    subjects = {label: {"kind": kind, "track_id": ident}
-                for label, ident in enumerate(matches, 1)}
+    labels = {i:dict(kind=key[0],track_id=key[1]) for i,key in enumerate(matches,1)}
+    sharp_rank = sorted(matches,key=lambda k:np.median([d["sharpness_score"] for d in groups[k]]),
+                        reverse=True)
+    depth_rank = sorted(matches,key=lambda k:np.median([d["depth_foreground_score"] for d in groups[k]]),
+                        reverse=True)
+    for i,key in enumerate(matches,1):
+        group = groups[key]
+        height = np.median([d["h"] for d in group])
+        shot_scale = ("ECU" if height>=.59 else "CU" if height>=.31 else "MS" if height>=.14
+                      else "WS" if height>=.05 else "EWS")
+        cast_id = group[0].get("cast_id")
+        telemetry[i] = dict(cast_id=cast_id,is_scene_lead=bool(cast_id and cast_id==shot["scene_lead"]),
+                            area_pct=round(float(np.median([d["w"]*d["h"] for d in group]))*100,2),
+                            sharpness_rank=sharp_rank.index(key)+1,depth_rank=depth_rank.index(key)+1,
+                            asd_score=round(float(np.percentile([d["score"] for d in group],75)),3)
+                            if key[0]=="faces" else None,
+                            motion_score=round(float(np.median([d["motion_score"] for d in group])),3),
+                            has_wide_text=shot["has_wide_text"],shot_scale=shot_scale)
     panels = []
-    evidence = []
-    for index, sample in enumerate(samples):
-        capture.set(cv2.CAP_PROP_POS_FRAMES, min(proxy_count-1, first+sample))
-        ok, frame = capture.read()
-        if not ok:
-            raise RuntimeError(f"Cannot decode director panel at proxy frame {first+sample}")
-        height = round(384*frame.shape[0]/frame.shape[1])
-        panel = cv2.resize(frame, (384, height), interpolation=cv2.INTER_AREA)
-        visible = []
-        for label, ident in enumerate(matches, 1):
-            d = matches[ident][index]
-            if abs(d["sample"]-sample) > 4:
+    for j,(sample,image) in enumerate(frames):
+        w,h = 280,round(280*image.shape[0]/image.shape[1])
+        panel = cv2.resize(image,(w,h),interpolation=cv2.INTER_AREA)
+        for label,key in enumerate(matches,1):
+            det = matches[key][j]
+            if abs(det["sample"]-sample)>4:
                 continue
-            x, y = round(d["x"]*384), round(d["y"]*height)
-            w, h = round(d["w"]*192), round(d["h"]*height/2)
-            left, top = max(0, x-w), max(0, y-h)
-            cv2.rectangle(panel, (left, top), (x+w, y+h), (35, 235, 255), 2)
-            caption = f"[{label}] {d['score']:.2f}" if kind == "face" else f"[{label}]"
-            cv2.putText(panel, caption, (left, max(16, top-3)),
-                        cv2.FONT_HERSHEY_SIMPLEX, .55, (35, 235, 255), 2, cv2.LINE_AA)
-            visible.append(f"[{label}] ASD={d['score']:.2f}" if kind == "face" else f"[{label}] ASD=N/A")
-        evidence.append(", ".join(visible) or "no tracked subject")
+            x0,y0 = max(0,round((det["x"]-det["w"]/2)*w)),max(0,round((det["y"]-det["h"]/2)*h))
+            x1,y1 = min(w-1,round((det["x"]+det["w"]/2)*w)),min(h-1,round((det["y"]+det["h"]/2)*h))
+            color = (55,222,255)
+            cv2.rectangle(panel,(x0,y0),(x1,y1),color,1)
+            cv2.putText(panel,f"[{label}]",(x0,max(13,y0-2)),cv2.FONT_HERSHEY_SIMPLEX,.46,color,1,
+                        cv2.LINE_AA)
         panels.append(panel)
-    ok, jpeg = cv2.imencode(".jpg", np.hstack(panels), [cv2.IMWRITE_JPEG_QUALITY, 84])
+    ok,jpeg = cv2.imencode(".jpg",np.hstack(panels),[cv2.IMWRITE_JPEG_QUALITY,86])
     if not ok:
-        raise RuntimeError("Could not encode director contact strip")
-    return jpeg.tobytes(), subjects, evidence
+        raise RuntimeError("Could not encode director contact sheet")
+    return jpeg.tobytes(),labels,telemetry
 
 
-def classify(complete, jpeg, subjects, evidence):
+def classify(complete,jpeg,labels,telemetry,previous,wide_text):
     prompt = (
-        "Choose one vertical framing for this shot. The image is one horizontal strip of the "
-        "same shot at 25%, 50%, and 75%, left to right. Bracketed IDs repeat across panels. "
-        f"Panel evidence: {' | '.join(evidence)}. "
-        "Prefer dialogue_speaker for a visible speaking subject, silent_reaction when a "
-        "listener's reaction is the visual focus, and action_focus for a clear action or object. "
-        "Use two_shot_split and split_stack only for two distinct subjects with equal importance "
-        "or a quick exchange, title_card and blur_fit when designed text needs its full width, "
-        "and establishing_wide with blur_fit when the setting itself matters. Otherwise choose crop. "
-        "For crop, identify the actual focal subject from the bracketed IDs. Use null if there "
-        "is no identifiable subject. Gaze is screen-left, center, or screen-right for that subject. "
-        "Use lower confidence only if the correct framing is genuinely unclear."
+        "Choose the vertical framing. Five panels show one shot at 10%, 30%, 50%, 70%, 90%. "
+        "Use crop for a readable main subject. Use blur_fit for protected text or a wide composition "
+        "whose important content cannot fit in one crop. Main subjects should be sharp and in focus. "
+        "Ignore blurred shoulders, extras, and tiny background faces. Prefer the established cast lead "
+        "during pauses when that person is the visual focus. Respect a reaction when it is clearly framed. "
+        "Use screen-relative gaze. For crop select one numbered track or null if none is valid. "
+        "Return a brief reason in under 20 words. "
+        f"Wide text detected: {str(wide_text).lower()}. Tracks: {json.dumps(telemetry,separators=(',',':'))}. "
+        f"Previous shot continuity: {json.dumps(previous,separators=(',',':'))}."
     )
     schema = Direction.model_json_schema()
-    schema["properties"]["selected_subject_id"] = {"enum": [*subjects, None]}
-    messages = [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {
-                "url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")}},
-            {"type": "text", "text": prompt}]}]
-    response = complete(messages, schema)
-    result = Direction.model_validate_json(response["choices"][0]["message"]["content"])
-    if result.selected_subject_id is not None and result.selected_subject_id not in subjects:
-        raise ValueError("The director selected an ID outside the supplied boxes")
-    return result
+    schema["properties"]["selected_track_id"] = {"enum":[*labels,None]}
+    response = complete([{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(jpeg).decode()}},
+        {"type":"text","text":prompt}]}],schema)
+    decision = Direction.model_validate_json(response["choices"][0]["message"]["content"])
+    if decision.selected_track_id is not None and decision.selected_track_id not in labels:
+        raise ValueError("The director selected an ID outside the supplied tracks")
+    return decision.model_dump()
 
 
-def direct(tracks, tmp, log_path, endpoint=None, model_name=MODEL_NAME):
-    from .planner import plan
-
-    preliminary_flags = {entry["shot_id"] for entry in plan(tracks)["entries"]
-                         if entry["needs_review"]}
-    pending = []
-    for shot_id, shot in enumerate(tracks["shots"]):
-        faces = shot["faces"]
-        subjects = faces or shot["objects"]
-        n = max(1, shot["proxy_samples"][1]-shot["proxy_samples"][0])
-        speaking = {d["sample"] for d in faces if d["score"] >= ASD_THRESHOLD}
-        if (len({d["id"] for d in subjects}) > 1 or len(speaking) < .25*n
-                or shot_id in preliminary_flags):
-            pending.append((shot_id, shot))
-    tracks["director_summary"] = {"requested": len(pending), "classified": 0}
-    if not pending:
-        return
-    capture = cv2.VideoCapture(str(tmp / "proxy.mp4"))
+def direct(tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
+    count = len(tracks["shots"])
+    tracks["director_summary"] = {"requested":count,"classified":0}
+    previous = dict(prev_intent=None,prev_crop_x=.5,prev_cast_id=None)
+    capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
     try:
         proxy_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        if not proxy_count:
-            raise RuntimeError("The director could not open the 25 fps proxy")
-        with inference_backend(log_path, endpoint, model_name) as complete:
-            for index, (shot_id, shot) in enumerate(pending, 1):
-                jpeg, subjects, evidence = contact_sheet(capture, shot, proxy_count)
+        if proxy_count < 1:
+            raise RuntimeError("Could not open proxy for director")
+        with inference_backend(log_path,endpoint,model_name) as complete:
+            for i,shot in enumerate(tracks["shots"],1):
+                jpeg,labels,telemetry = contact_sheet(capture,shot,proxy_count)
                 try:
-                    verdict = classify(complete, jpeg, subjects, evidence)
-                except (URLError, TimeoutError, ValidationError, ValueError, KeyError, IndexError) as exc:
+                    shot["direction"] = classify(complete,jpeg,labels,telemetry,previous,shot["has_wide_text"])
+                    shot["direction_subjects"] = labels
+                    tracks["director_summary"]["classified"]+=1
+                except (URLError,TimeoutError,ValidationError,ValueError,KeyError,IndexError) as exc:
                     shot["direction_error"] = str(exc)
-                    print(f"Director review required for shot {shot_id}: {exc}", flush=True)
-                else:
-                    shot["direction"] = verdict.model_dump()
-                    shot["direction_subjects"] = subjects
-                    tracks["director_summary"]["classified"] += 1
-                if index % 5 == 0 or index == len(pending):
-                    print(f"Director processed {index}/{len(pending)} shots", flush=True)
+                    print(f"Director flagged shot {i-1}: {exc}",flush=True)
+                _,group = choose(shot)
+                guess = float(np.median([d["x"] for d in group])) if group else .5
+                half = tracks["crop_w"]/tracks["width"]/2
+                previous = dict(prev_intent=(shot.get("direction") or {}).get("shot_intent"),
+                                prev_crop_x=round(float(np.clip(guess,half,1-half)),4),
+                                prev_cast_id=group[0].get("cast_id") if group else None)
+                if i%5==0 or i==count:
+                    print(f"Director processed {i}/{count} shots",flush=True)
     finally:
         capture.release()
-    if not tracks["director_summary"]["classified"]:
+    if count and not tracks["director_summary"]["classified"]:
         raise RuntimeError("The VLM did not return any valid shot directions")

@@ -1,0 +1,66 @@
+import { Check, ChevronDown, DiamondPlus, Focus, RotateCcw, ScanLine, Scissors, Trash2 } from 'lucide-react'
+import { basicPose, interpolation, pose, timecode, transforms, words } from './model'
+import type { Interpolation, Pose } from './model'
+import { approve, clearKeys, current, go, keyframe, merge, placement, preset, reset, setLayout, split, updateEntry, useStudio } from './store'
+
+export default function InspectorPanel() {
+  const s=useStudio(),e=current(s),project=s.project
+  if(!e||!project)return <aside className="pane inspector"><div className="pane-heading"><Focus size={15}/> Inspector</div><div className="empty">Select a shot in the planned range.</div></aside>
+  const isSplit=e.mode==='split_stack', i=isSplit?s.boxIndex:0, p=s.draft?.id===e.id?s.draft.point:transforms(e,s.frame)[i]??basicPose(e)
+  const fields=[['x','Position X',0,1,.001],['y','Position Y',0,1,.001],['zoom','Zoom',1,1.4,.01]] as const
+  const cast=e.direction?.cast_id??project.cast[e.id]
+  return <aside className="pane inspector">
+    <div className="pane-heading"><Focus size={15}/> Inspector <span className="time">#{s.entries.indexOf(e)+1}</span></div>
+    <div className="inspector-scroll">
+      <div className="inspector-section"><h3>Framing</h3>
+        <div className="segments">{(['Left','Center','Right'] as const).map((label,j)=><button key={label} onClick={()=>preset([.25,.5,.75][j])}>{label} <kbd>{j+1}</kbd></button>)}</div>
+        <div className="segments layout-picker">
+          <button className={e.mode==='crop'?'selected':''} onClick={()=>setLayout('crop')}>Crop</button>
+          <button className={e.mode==='blur_fit'?'selected':''} onClick={()=>setLayout('blur_fit')}>Blur-Fit</button>
+          <button className={isSplit?'selected':''} onClick={()=>setLayout('split_stack')}>Manual Split</button>
+        </div>
+        {isSplit&&<div className="segments"><button className={i===0?'selected':''} onClick={()=>useStudio.setState({boxIndex:0})}>Top A</button>
+          <button className={i===1?'selected':''} onClick={()=>useStudio.setState({boxIndex:1})}>Bottom B</button></div>}
+      </div>
+      <div className="inspector-section"><h3>Transform</h3>
+        {fields.map(([key,label,min,max,step])=><label className="transform-row" key={key}><span>{label}</span>
+          <input type="range" aria-label={label} min={min} max={max} step={step} value={p[key]}
+            disabled={e.mode==='blur_fit'} onChange={v=>placement({...p,[key]:+v.target.value},i,true)}
+            onPointerUp={v=>placement({...p,[key]:+v.currentTarget.value},i)}
+            onBlur={()=>{if(useStudio.getState().draft)placement(p,i)}}
+            onKeyUp={()=>{if(useStudio.getState().draft)placement(p,i)}}/>
+          <input type="number" aria-label={label+' value'} key={`${e.id}-${i}-${p[key].toFixed(3)}`} min={min} max={max} step={step}
+            defaultValue={p[key].toFixed(key==='zoom'?2:3)} disabled={e.mode==='blur_fit'}
+            onBlur={v=>{const n=Number(v.currentTarget.value); if(v.currentTarget.value&&Number.isFinite(n)&&n!==p[key])placement({...p,[key]:n},i,false,true)}}
+            onKeyDown={v=>{if(v.key==='Enter')v.currentTarget.blur()}}/></label>)}
+      </div>
+      <div className="inspector-section"><h3>Motion</h3>
+        <select aria-label="Interpolation" value={interpolation(e)} disabled={e.mode!=='crop'} onChange={v=>{
+          const value=v.target.value as Interpolation
+          updateEntry({interpolation:value,...(value==='static'?pose(e,s.frame):{})})
+        }}><option value="static">Static</option><option value="linear">Linear</option><option value="ease_in_out">Ease-In-Out</option></select>
+        <button className="wide" disabled={e.mode!=='crop'} onClick={keyframe}><DiamondPlus size={14}/> Add / Update Keyframe <kbd>K</kbd></button>
+        {!!e.keyframes?.length&&<div className="keys">
+          {e.keyframes.map(k=><div className="key-row" key={k.t_norm}>
+            <button className="time" onClick={()=>go(Math.round(e.start+k.t_norm*(e.end-e.start)))}>{timecode(Math.round(e.start+k.t_norm*(e.end-e.start)),project.fps)}</button>
+            <span className="time">{k.x.toFixed(2)} · {k.y.toFixed(2)} · {k.zoom.toFixed(2)}×</span>
+            <button aria-label="Delete keyframe" onClick={()=>updateEntry({keyframes:e.keyframes?.filter(v=>v!==k)})}><Trash2 size={13}/></button>
+          </div>)}
+          <button onClick={clearKeys}>Clear keyframes</button></div>}
+      </div>
+      <div className="inspector-section"><h3>Shot</h3>
+        <div className="action-grid"><button disabled={s.frame<=e.start} onClick={split}><Scissors size={14}/> Split at Playhead</button>
+          <button disabled={s.entries.at(-1)?.id===e.id} onClick={merge}>Merge with Next</button></div>
+        <button className="wide" onClick={reset}><RotateCcw size={14}/> Reset to AI Plan</button>
+      </div>
+      <details className="inspector-section insight" open><summary><ScanLine size={14}/> AI Director <ChevronDown size={13}/></summary>
+        <div className="insight-line"><strong>{words(e.direction?.shot_intent)||'Unclassified'}</strong>
+          <span>{e.direction?.confidence===undefined?'—':`${Math.round(e.direction.confidence*100)}% confidence`}</span></div>
+        <div className="insight-line"><span>Cast {cast??'—'}</span><span>QC {e.qc_score??'—'}</span></div>
+        {e.qc_flags?.length? <div className="warn">{e.qc_flags.map(words).join(' · ')}</div>:null}
+        {e.direction?.reason&&<p>{e.direction.reason}</p>}
+      </details>
+    </div>
+    <button className="approve" onClick={approve}><Check size={16}/> Approve & Next Flag <kbd>Space</kbd></button>
+  </aside>
+}

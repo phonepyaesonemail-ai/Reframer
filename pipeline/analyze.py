@@ -1,4 +1,5 @@
 import sys
+import subprocess
 from bisect import bisect_left
 from fractions import Fraction
 from itertools import islice
@@ -12,6 +13,7 @@ from python_speech_features import mfcc
 from scipy.io import wavfile
 
 from .media import ff, seconds
+from .vad import vocal_intervals, waveform
 
 ASD_THRESHOLD = 0.5
 MODELS = Path("third_party/models")
@@ -119,15 +121,16 @@ def track_faces(images, detector, width, height, audio, speaker):
     return output
 
 
-def track_objects(images, yolo, width, height):
+def track_objects(images, yolo, width, height, step=1):
     output, previous = [], {}
-    for i, _, boxes in boxed_tracks(images, yolo):
+    for i, _, boxes in boxed_tracks(islice(images, 0, None, step), yolo):
+        i *= step
         for x1, y1, x2, y2, ident, conf, kind, _ in boxes.tolist():
             ident = int(ident)
             x, y = (x1+x2)/(2*width), (y1+y2)/(2*height)
             w, h = (x2-x1)/width, (y2-y1)/height
             px, py = previous.get(ident, (x, y))
-            motion = min(1., 25 * np.hypot(x-px, y-py))
+            motion = min(1., 25/step * np.hypot(x-px, y-py))
             previous[ident] = x, y
             score = float(conf * np.sqrt(w*h) * (1 + motion) * (1.2 if kind == 0 else 1))
             output.append(dict(sample=i, id=ident, x=x, y=y, w=w, h=h, confidence=conf,
@@ -184,8 +187,16 @@ def make_proxy(meta, tmp, fps):
     if height != full_h:
         filters += f",hwdownload,format=nv12,crop={width}:{height}:0:{top}"
     filters += ",setsar=1"
-    ff([*common, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-        "-i", meta["source"], "-vf", filters, *encode, *audio])
+    try:
+        ff([*common, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+            "-i", meta["source"], "-vf", filters, *encode, *audio], stderr=subprocess.PIPE)
+        meta["proxy_decode"] = "nvdec"
+    except subprocess.CalledProcessError as exc:
+        print(f"Proxy is using CPU decode: {exc.stderr.decode(errors='replace').strip()}", flush=True)
+        meta["proxy_decode"] = "cpu_fallback"
+        ff([*common, "-i", meta["source"], "-vf",
+            f"fps=25:start_time=0,scale={width}:{full_h},crop={width}:{height}:0:{top},setsar=1",
+            *encode, *audio])
     return proxy, mix, width, height, count
 
 
@@ -203,9 +214,15 @@ def analyze(meta, tmp):
     print(f"Single proxy {proxy_time:.2f}s, Demucs vocals {vocal_time:.2f}s", flush=True)
     speaker = SpeakerModel()
     face_detector = YOLO(str(MODELS / "yolov8n-face.pt"))
-    meta.update(version=2, asd_weights=str(speaker.weights),
+    meta.update(version=3, asd_weights=str(speaker.weights),
                 audio_analysis="htdemucs_vocals" if meta["audio"] else None,
                 analysis_timings={"proxy": round(proxy_time, 3), "vocals": round(vocal_time, 3)})
+    started = perf_counter()
+    if audio is not None:
+        meta["vocal_intervals"] = vocal_intervals(audio, fps, meta["first"], meta["frames"])
+        rate, source_audio = wavfile.read(mix, mmap=True)
+        meta["waveform"] = waveform(source_audio, rate)
+    meta["analysis_timings"]["vad_waveform"] = round(perf_counter()-started, 3)
     native = [meta["first"] + min(meta["frames"]-1, round(i*fps/25)) for i in range(count)]
     yolo = None
     stream = frames(proxy)
@@ -218,10 +235,11 @@ def analyze(meta, tmp):
             faces = track_faces(islice(stream, n), face_detector, width, height,
                                 None if audio is None else audio[first*640:stop*640], speaker)
             objects = []
-            if n and not any(d["score"] >= ASD_THRESHOLD for d in faces):
+            if n:
                 if yolo is None:
                     yolo = YOLO(str(MODELS / "yolo11n.pt"))
-                objects = track_objects(proxy_slice(proxy, first, n), yolo, width, height)
+                step = 4 if any(d["score"] >= ASD_THRESHOLD for d in faces) else 1
+                objects = track_objects(proxy_slice(proxy, first, n), yolo, width, height, step)
             for detection in faces + objects:
                 detection["frame"] = native[first+detection["sample"]]
             shot.update(faces=faces, objects=objects)

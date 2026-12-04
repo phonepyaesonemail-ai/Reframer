@@ -1,156 +1,197 @@
-from collections import defaultdict
 from fractions import Fraction
 from itertools import pairwise
 
 import numpy as np
-from scipy.signal import savgol_filter
+from scipy import sparse
+from scipy.optimize import linprog
 
-from .analyze import ASD_THRESHOLD
-
-
-def leaders(detections):
-    by_sample = defaultdict(list)
-    for det in detections:
-        by_sample[det["sample"]].append(det)
-    return {sample: max(group, key=lambda det: det["score"])
-            for sample, group in sorted(by_sample.items())}
+from .subjects import candidate_groups, choose, rank
 
 
-def speaker_cuts(best, end, fps):
-    current = next(iter(best.values()))["id"]
-    switches = []
-    challenger, since, last = None, None, None
-    for sample, det in best.items():
-        ident = det["id"]
-        if ident == current:
+def camera_path(target, bounds, fps, velocity=.38):
+    n = len(target)
+    if n == 1:
+        return np.clip(target, bounds[:,0], bounds[:,1])
+    matrices = [sparse.eye(n, format="csr")]
+    for _ in range(min(3,n-1)):
+        prior = matrices[-1]
+        matrices.append(prior[1:]-prior[:-1])
+    sizes = [d.shape[0] for d in matrices]
+    op = sparse.vstack(matrices, format="csr")
+    slack = sparse.eye(sum(sizes),format="csr")
+    offset = np.r_[target, np.zeros(sum(sizes)-n)]
+    constraints = sparse.vstack([sparse.hstack([op,-slack]),
+                                 sparse.hstack([-op,-slack])],format="csr")
+    rhs = np.r_[offset,-offset]
+    if velocity is not None:
+        derivative = matrices[1]
+        cap = sparse.vstack([derivative,-derivative])
+        constraints = sparse.vstack([constraints,sparse.hstack([
+            cap,sparse.csr_matrix((cap.shape[0],sum(sizes)))])],format="csr")
+        rhs = np.r_[rhs,np.full(cap.shape[0],velocity/fps)]
+    weights = np.concatenate([np.full(size,weight) for size,weight in zip(sizes,(1.,4.,28.,85.))])
+    result = linprog(np.r_[np.zeros(n),weights],A_ub=constraints,b_ub=rhs,
+                     bounds=[*map(tuple,bounds),*([(0,None)]*sum(sizes))],method="highs")
+    return result.x[:n] if result.success else None
+
+
+def track_geometry(group, frames, ratio):
+    indexed = {d["frame"]:d for d in group}
+    t = sorted(indexed)
+    x = np.interp(frames,t,[indexed[i]["x"] for i in t])
+    w = np.interp(frames,t,[indexed[i]["w"] for i in t])
+    observed = np.full(len(frames), False)
+    for index in t:
+        observed |= abs(frames-index)<=max(3, len(frames)//50)
+    left = np.maximum(0.,x-w/2)
+    right = np.minimum(1.,x+w/2)
+    return x,left,right,observed
+
+
+def geometry_bounds(left,right,observed,ratio):
+    n = len(left)
+    half = ratio/2
+    limit_min,limit_max = max(half,0.),min(1-half,1.)
+    strict = np.column_stack([np.maximum(limit_min,right+ratio*.08-half),
+                              np.minimum(limit_max,left-ratio*.08+half)])
+    containment = np.column_stack([np.maximum(limit_min,right-half),
+                                   np.minimum(limit_max,left+half)])
+    feasible = strict[:,0]<=strict[:,1]
+    bounds = np.where(feasible[:,None],strict,containment)
+    impossible = (bounds[:,0]>bounds[:,1]) & observed
+    bounds[~observed | impossible] = [limit_min,limit_max]
+    return bounds,impossible
+
+
+def energy_profiles(shot,frames):
+    visual = shot.get("saliency", [])
+    if not visual:
+        return np.zeros((len(frames),80))
+    first,stop = shot["proxy_samples"]
+    span = max(1,stop-first-1)
+    anchor = np.array([shot["start"]+(shot["end"]-shot["start"])*d["sample"]/span
+                       for d in visual])
+    values = np.array([d["energy"] for d in visual])
+    return np.column_stack([np.interp(frames,anchor,values[:,i]) for i in range(values.shape[1])])
+
+
+def visual_coverage(energy,center,ratio):
+    bins = (np.arange(energy.shape[1])+.5)/energy.shape[1]
+    return (energy*(abs(bins[None,:]-np.asarray(center)[:,None])<=ratio/2)).sum(axis=1)
+
+
+def framing_inputs(shot, group, start,end,ratio,gaze):
+    frames = np.arange(start,end+1)
+    profiles = energy_profiles(shot,frames)
+    n = len(frames)
+    physical = np.tile([ratio/2,1-ratio/2],(n,1))
+    options = np.linspace(ratio/2,1-ratio/2,65)
+    bins = (np.arange(profiles.shape[1])+.5)/profiles.shape[1]
+    windows = (abs(bins[:,None]-options[None,:])<=ratio/2).astype(float)
+    weighted = profiles @ windows
+    best_visual = weighted.max(axis=1)
+    if group:
+        target,left,right,observed = track_geometry(group,frames,ratio)
+        bounds,impossible = geometry_bounds(left,right,observed,ratio)
+        offset = {"left":-.075,"right":.075,"center":0.}[gaze]*ratio
+        if not offset and n>=8 and abs(target[-1]-target[0])>.045:
+            offset = .07*ratio*float(np.sign(target[-1]-target[0]))
+        neutral = np.clip(target,bounds[:,0],bounds[:,1])
+        biased = np.clip(target+offset,bounds[:,0],bounds[:,1])
+        target = np.where(visual_coverage(profiles,biased,ratio)+.045>=
+                          visual_coverage(profiles,neutral,ratio),biased,neutral)
+    else:
+        bounds,impossible,observed = physical,np.zeros(n,bool),np.zeros(n,bool)
+        target = np.full(n,.5)
+    allowed = (options[None,:]>=bounds[:,:1]) & (options[None,:]<=bounds[:,1:])
+    score = weighted - .09*abs(options[None,:]-target[:,None])
+    candidate = np.argmax(np.where(allowed,score,-10),axis=1)
+    mass = visual_coverage(profiles,target,ratio)
+    redirect = (allowed.any(axis=1) & (best_visual>.23)
+                & ((mass<.48*best_visual) | (not group)))
+    target = np.where(redirect,options[candidate],target)
+    target = np.clip(target,bounds[:,0],bounds[:,1])
+    return frames,profiles,target,bounds,impossible,observed,best_visual
+
+
+def keyframe_path(entry, path):
+    if len(path)<=1 or float(np.ptp(path))<1e-6:
+        entry["x"] = float(path[0])
+        entry["interpolation"] = "static"
+        entry.pop("keyframes",None)
+        return
+    delta = np.diff(path)
+    points = sorted({0,len(path)-1,*((np.flatnonzero(abs(np.diff(delta))>1e-8)+1).tolist())})
+    entry["interpolation"] = "linear"
+    entry["x"] = float(path[0])
+    entry["keyframes"] = [dict(t_norm=i/(len(path)-1),x=float(path[i]),y=.5,zoom=1.)
+                         for i in points]
+
+
+def virtual_boundaries(shot, first_key, groups, fps, vocal_intervals):
+    if not first_key or first_key[0]!="faces":
+        return []
+    leaders = {}
+    for key,group in groups.items():
+        if key[0]!="faces" or rank(shot,key,group)<.28:
+            continue
+        for d in group:
+            if d["score"] >= .57 and (d["sample"] not in leaders or
+                                       leaders[d["sample"]][0]["score"]<d["score"]):
+                leaders[d["sample"]] = (d,key)
+    gaps = [(a[1],b[0]) for a,b in pairwise(vocal_intervals) if b[0]-a[1]>=.16*fps]
+    current, challenger, since, last = first_key, None, 0, -2
+    cuts = []
+    for sample,(d,key) in sorted(leaders.items()):
+        if key==current:
             challenger = None
-        elif challenger != ident or sample != last + 1:
-            challenger, since = ident, sample
-        elif sample - since >= 20 and end+1-det["frame"] >= fps:
-            current = ident
-            switches.append((det["frame"], current))
-            challenger = None
-        last = sample
-    return switches
-
-
-def rapid_pair(best, groups):
-    median = {ident: np.median([d["x"] for d in group]) for ident, group in groups.items()}
-    samples = {ident: {d["sample"] for d in group} for ident, group in groups.items()}
-    turns = []
-    last = None
-    for sample, det in best.items():
-        ident = det["id"]
-        if last is not None and last != ident and abs(median[ident] - median[last]) >= .22:
-            pair = tuple(sorted((last, ident)))
-            if len(samples[last] & samples[ident]) >= 3:
-                turns.append((sample, pair))
-        last = ident
-    return next((pair for (a, pair), (b, next_pair) in pairwise(turns)
-                 if pair == next_pair and b-a <= 30), None)
-
-
-def make_entry(start, end, chosen, reason, ident, shot_id, participants, mode, gaze, lead):
-    chosen = sorted(chosen, key=lambda det: det["frame"])
-    offset = {"left": -lead, "center": 0., "right": lead}[gaze]
-    if gaze == "center" and len(chosen) >= 4:
-        size = max(1, len(chosen)//4)
-        movement = np.median([d["x"] for d in chosen[-size:]]) - np.median(
-            [d["x"] for d in chosen[:size]])
-        if abs(movement) >= .035:
-            offset = float(np.sign(movement))*lead
-    x = float(np.clip(np.median([d["x"] for d in chosen])+offset, 0, 1)) if chosen else .5
-    entry = dict(id=ident, shot_id=shot_id, start=start, end=end, mode=mode,
-                 x=x, needs_review=reason is not None, flag_reason=reason)
-    if len(participants) >= 2:
-        entry["split_x"] = [float(np.median([d["x"] for d in group]))
-                            for group in participants[:2]]
-    if mode != "crop" or reason or len(chosen) < 2 or all(.375 <= d["x"] <= .625 for d in chosen):
-        return entry
-    points = {d["frame"]: d["x"] for d in chosen}
-    frames = np.arange(start, end+1)
-    xs = np.interp(frames, sorted(points), [points[f]+offset for f in sorted(points)])
-    window = min(25, len(xs) if len(xs) % 2 else len(xs)-1)
-    if window >= 5:
-        xs = savgol_filter(xs, window, 2)
-    entry["keyframes"] = [[int(frames[i]), float(np.clip(xs[i], 0, 1))]
-                          for i in sorted({*range(0, len(xs), 6), len(xs)-1})]
-    return entry
+        elif key!=challenger or sample!=last+1:
+            challenger,since = key,sample
+        elif sample-since>=20:
+            eligible = [(a+b)//2 for a,b in gaps if abs((a+b)//2-d["frame"])<=.38*fps
+                        and a>=shot["start"]+fps and b<=shot["end"]+1-fps
+                        and (not cuts or (a+b)//2-cuts[-1][0]>=fps)]
+            if eligible:
+                cuts.append((min(eligible,key=lambda x:abs(x-d["frame"])),key))
+                current,challenger = key,None
+        last=sample
+    return cuts
 
 
 def plan(tracks):
     entries = []
     fps = float(Fraction(tracks["fps"]))
-    # Ten percent of the crop width gives profiles room on the side they face.
-    lead = .1*tracks.get("crop_w", 9)/tracks.get("width", 16)
-    for shot_id, shot in enumerate(tracks["shots"]):
-        start, end = shot["start"], shot["end"]
-        speaking = [d for d in shot["faces"] if d["score"] >= ASD_THRESHOLD]
-        best = leaders(speaking)
-        faces, objects = defaultdict(list), defaultdict(list)
-        for det in shot["faces"]:
-            faces[det["id"]].append(det)
-        for det in shot["objects"]:
-            objects[det["id"]].append(det)
-        groups = (faces if best else objects or faces)
-        decision = shot.get("direction")
-        selected = decision["selected_subject_id"] if decision else None
-        labels = shot.get("direction_subjects", {})
-        selected = labels.get(selected) or labels.get(str(selected))
-        direction_groups = faces if shot["faces"] else objects
-        selected_id = selected["track_id"] if selected else None
-        trusted = bool(decision and decision["confidence"] >= .60)
-        intent = decision["shot_intent"] if decision else None
-        mode, gaze = "crop", "center"
-        pair = rapid_pair(best, faces)
-        if trusted and intent == "title_card":
-            mode = "blur_fit"
-        elif pair:
-            mode, groups = "split_stack", faces
-        elif trusted and decision["layout"] == "split_stack" and len(direction_groups) >= 2:
-            mode, groups = "split_stack", direction_groups
-        elif trusted and decision["layout"] == "blur_fit":
-            mode = "blur_fit"
-        use_direction = trusted and mode == "crop" and selected_id in direction_groups
-        if use_direction:
-            groups, gaze = direction_groups, decision["gaze_direction"]
-        ranked = sorted(groups, key=lambda ident: sum(d["score"] for d in groups[ident]),
-                        reverse=True)
-        participants = [groups[i] for i in (pair if pair and mode == "split_stack" else ranked)]
-        current = next(iter(best.values()))["id"] if best else (ranked[0] if ranked else None)
-        if use_direction:
-            current = selected_id
-        elif current not in groups:
-            current = ranked[0] if ranked else None
-        boundaries = [(start, current)]
-        if best and mode == "crop" and (not use_direction or intent == "dialogue_speaker"):
-            speaker_leads = dict(best)
-            # Start hysteresis from the director's choice when it selected the opening speaker.
-            if use_direction:
-                sample = min(speaker_leads)
-                speaker_leads[sample] = {**speaker_leads[sample], "id": current}
-            boundaries.extend((frame, ident) for frame, ident in speaker_cuts(speaker_leads, end, fps)
-                              if start < frame <= end)
-        boundaries.append((end + 1, None))
-        for (first, ident), (stop, _) in pairwise(boundaries):
-            chosen = [d for d in groups.get(ident, []) if first <= d["frame"] < stop]
-            if mode != "crop" or (use_direction and bool(chosen)):
-                reason = None
-            elif not groups:
-                reason = "NO_SUBJECT"
-            elif (not chosen or np.median([d["h"] for d in chosen]) < .04
-                  or np.median([d["confidence"] for d in chosen]) < .35
-                  or len(chosen) < .25 * (stop-first) * 25 / fps):
-                reason = "LOW_CONF"
-            else:
-                reason = None
-            entry = make_entry(first, stop-1, chosen, reason, len(entries), shot_id, participants,
-                               mode, gaze if ident == current else "center", lead)
-            if decision:
-                entry["direction"] = decision
-                entry["direction_subjects"] = labels
-            elif shot.get("direction_error"):
-                entry["direction_error"] = shot["direction_error"]
+    ratio = tracks["crop_w"]/tracks["width"]
+    for sid,shot in enumerate(tracks["shots"]):
+        first,last = shot["start"],shot["end"]
+        decision = shot.get("direction") or {}
+        selected,group = choose(shot)
+        mode = "blur_fit" if (shot.get("has_wide_text") or
+                decision.get("confidence",0.)>=.58 and (decision.get("layout")=="blur_fit" or
+                decision.get("shot_intent")=="title_or_text")) else "crop"
+        groups = candidate_groups(shot)
+        points = [(first,selected)]
+        if mode=="crop" and decision.get("shot_intent","dialogue_speaker")=="dialogue_speaker":
+            points.extend(virtual_boundaries(shot,selected,groups,fps,tracks.get("vocal_intervals",[])))
+        points.append((last+1,None))
+        for (start,key),(stop,_) in pairwise(points):
+            chosen = [d for d in groups.get(key,[]) if start<=d["frame"]<stop]
+            gaze = decision.get("gaze_direction","center") if key==selected else "center"
+            frame,energy,target,bounds,impossible,observed,best=framing_inputs(
+                shot,chosen,start,stop-1,ratio,gaze)
+            layout = mode
+            if mode=="crop" and not chosen and float(np.median(best))<.40:
+                layout = "blur_fit"
+            entry = dict(id=len(entries),shot_id=sid,start=start,end=stop-1,
+                         source="ai",mode=layout,x=.5,y=.5,zoom=1.,interpolation="static",
+                         real_cut=start==first,approved=False,needs_review=False,flag_reason=None,
+                         direction=decision,selected_track=list(key) if key else None,
+                         gaze_direction=gaze,has_wide_text=bool(shot.get("has_wide_text")))
+            if layout=="crop":
+                path = camera_path(target,bounds,fps)
+                if path is None:
+                    path = camera_path(target,bounds,fps,velocity=None)
+                keyframe_path(entry,path if path is not None else target)
             entries.append(entry)
-    return {**{key: value for key, value in tracks.items() if key != "shots"},
-            "entries": entries}
+    return {**{key:value for key,value in tracks.items() if key!="shots"},
+            "hard_cuts":[shot["start"] for shot in tracks["shots"]],"entries":entries}

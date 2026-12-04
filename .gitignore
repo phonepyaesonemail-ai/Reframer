@@ -8,3 +8,5 @@ third_party/
 *.mkv
 *.mov
 *.avi
+studio_app/node_modules/
+studio_app/dist/

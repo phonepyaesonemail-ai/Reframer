@@ -1,0 +1,78 @@
+import bisect
+
+import cv2
+import numpy as np
+
+
+def pose(entry, frame):
+    base = tuple(float(entry.get(k,d)) for k,d in (("x",.5),("y",.5),("zoom",1.)))
+    points = entry.get("keyframes",[])
+    mode = entry.get("interpolation","linear")
+    if not points or mode=="static":
+        return base
+    if not isinstance(points[0],dict):
+        indexes = [p[0] for p in points]
+        return float(np.interp(frame,indexes,[p[1] for p in points])),base[1],base[2]
+    t = (frame-entry["start"])/max(1,entry["end"]-entry["start"])
+    i = bisect.bisect_right([p["t_norm"] for p in points],t+1e-12)
+    if i==0 or i==len(points):
+        p = points[0 if i==0 else -1]
+        return p["x"],p["y"],p["zoom"]
+    a,b = points[i-1],points[i]
+    factor = (t-a["t_norm"])/(b["t_norm"]-a["t_norm"])
+    if mode=="ease_in_out":
+        factor = factor*factor*(3-2*factor)
+    return tuple(a[k]+factor*(b[k]-a[k]) for k in ("x","y","zoom"))
+
+
+def box_rect(width,height,aspect,x,y,zoom=1.):
+    zoom = max(1.,min(1.4,zoom))
+    cw = max(1,round(min(width,height*aspect)/zoom))
+    ch = max(1,round(min(height,width/aspect)/zoom))
+    left = min(width-cw,max(0,round(x*width-cw/2)))
+    top = min(height-ch,max(0,round(y*height-ch/2)))
+    return left,top,cw,ch
+
+
+def framing_boxes(plan,entry,frame):
+    w,h = plan["width"],plan["active_h"]
+    mode = entry["mode"]
+    if mode=="blur_fit":
+        return []
+    if mode=="split_stack":
+        left,right = entry.get("split_x",[.25,.75])
+        boxes = [entry.get("top_box",dict(x=left,y=.5,zoom=1.)),
+                 entry.get("bottom_box",dict(x=right,y=.5,zoom=1.))]
+        return [box_rect(w,h,9/8,box["x"],box["y"],box.get("zoom",1.)) for box in boxes]
+    return [box_rect(w,h,9/16,*pose(entry,frame))]
+
+
+def clamp_pose(plan, x,y,zoom,aspect=9/16):
+    width,height = plan["width"],plan["active_h"]
+    zoom = float(np.clip(zoom,1.,1.4))
+    halfw = min(1.,height*aspect/width)/(2*zoom)
+    halfh = min(1.,width/(height*aspect))/(2*zoom)
+    return float(np.clip(x,halfw,1-halfw)),float(np.clip(y,halfh,1-halfh)),zoom
+
+
+def compose(image,plan,entry,frame,size=(1080,1920)):
+    width,height = size
+    top = plan["active_y"]
+    active = image[top:top+plan["active_h"],:plan["width"]]
+    if entry["mode"]=="blur_fit":
+        w,h = active.shape[1],active.shape[0]
+        x,y,cw,ch = box_rect(w,h,9/16,.5,.5)
+        small = cv2.resize(active[y:y+ch,x:x+cw],(135,240),interpolation=cv2.INTER_AREA)
+        bg = cv2.resize(cv2.GaussianBlur(small,(0,0),6.),size,interpolation=cv2.INTER_LINEAR)
+        scale = min(width/w,height/h)
+        fw,fh = max(1,round(w*scale)),max(1,round(h*scale))
+        x,y = (width-fw)//2,(height-fh)//2
+        bg[y:y+fh,x:x+fw] = cv2.resize(active,(fw,fh),interpolation=cv2.INTER_LANCZOS4)
+        return bg
+    boxes = framing_boxes(plan,entry,frame)
+    pieces = []
+    for i,(x,y,w,h) in enumerate(boxes):
+        out_height = height if len(boxes)==1 else (height//2 if i==0 else height-height//2)
+        pieces.append(cv2.resize(active[y:y+h,x:x+w],(width,out_height),
+                                 interpolation=cv2.INTER_LANCZOS4))
+    return pieces[0] if len(pieces)==1 else np.vstack(pieces)
