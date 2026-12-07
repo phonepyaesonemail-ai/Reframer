@@ -4,11 +4,13 @@ import json
 import os
 import subprocess
 from contextlib import contextmanager, nullcontext
+from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from pipeline.media import read, save
+from pipeline.schemas import RunReport
+from pipeline.timeline import frame_count
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
 
@@ -47,7 +49,7 @@ def timed(timings, name, step, *args):
 
 @contextmanager
 def gpu_samples(work, *, append=False):
-    with (work/"gpu_samples_v5.csv").open("ab" if append else "wb") as out:
+    with (work/"gpu_samples_v6.csv").open("ab" if append else "wb") as out:
         monitor = subprocess.Popen(["nvidia-smi","--query-gpu=memory.used,utilization.gpu",
                                     "--format=csv,noheader,nounits","-lms","250"],stdout=out)
         try:
@@ -58,7 +60,7 @@ def gpu_samples(work, *, append=False):
 
 
 def peak_device(work):
-    gpu = [line.split(",") for line in (work/"gpu_samples_v5.csv").read_text().splitlines()]
+    gpu = [line.split(",") for line in (work/"gpu_samples_v6.csv").read_text().splitlines()]
     return max((int(row[0]) for row in gpu if row[0].strip().isdigit()),default=0)
 
 
@@ -67,6 +69,8 @@ def run(source, options):
     work.mkdir(parents=True, exist_ok=True)
     plan_path = work / "reframe_plan.json"
     timings = {}
+    checkpoint = None
+    began = perf_counter()
     if options.render_only:
         plan = read(current_plan(work))
         if plan["source"] != str(source):
@@ -74,72 +78,107 @@ def run(source, options):
         prior_report = work/f"run_report_v{plan.get('version',1)}.json"
         if prior_report.is_file():
             prior = read(prior_report)
-            if prior["source"]==plan["source"] and prior.get("frames",plan["frames"])==plan["frames"]:
+            if prior["source"]==plan["source"] and prior.get("source_range_frames",prior.get("frames"))==plan["frames"]:
                 timings.update(prior["timings"])
     else:
         import torch
-        from pipeline.analyze import analyze
+        from pipeline.analyze import analyze, audio_intelligence
+        from pipeline.checkpoint import Checkpoint
         from pipeline.director import critique, direct
+        from pipeline.ingest import ingest_proxies
         from pipeline.intelligence import inspect
         from pipeline.planner import plan as make_plan
         from pipeline.point_tracker import track_action
         from pipeline.pose_focus import inspect_pose
         from pipeline.qc import audit
+        from pipeline.schemas import QCReport, plan_contract, tracks_contract
         from pipeline.shots import detect
 
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA-enabled PyTorch and a supported NVIDIA GPU are required")
         print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}, "
-              f"{torch.cuda.get_device_name(0)}", flush=True)
+              f"{torch.cuda.get_device_name(0)}",flush=True)
         torch.cuda.set_per_process_memory_fraction(.72)
         torch.cuda.reset_peak_memory_stats()
-        with gpu_samples(work), TemporaryDirectory(dir=work) as temp:
-            def visual_stage(name, step, *args):
-                result = timed(timings,name,step,*args)
-                gc.collect()
-                torch.cuda.empty_cache()
-                return result
+        checkpoint = Checkpoint(work,source,options.start,options.duration,
+                                resume=options.resume and not options.force_reanalyze,
+                                clean=options.clean_cache,
+                                settings={"director":options.director_model,"endpoint":options.director_endpoint})
+        folder = checkpoint.folder
+        with gpu_samples(work):
+            def stage(name,step,*,artifact=None,required=()):
+                try:
+                    return checkpoint.stage(timings,name,step,artifact=artifact,required=required)
+                finally:
+                    gc.collect()
+                    torch.cuda.empty_cache()
 
-            meta = visual_stage("shot_detection", detect, source, options.start,
-                         options.duration, Path(temp))
-            tracks = visual_stage("tracking_asd", analyze, meta, Path(temp))
-            tracks["version"] = 5
-            visual_stage("visual_intelligence", inspect, tracks, Path(temp), timings)
-            visual_stage("pose_focus", inspect_pose, tracks, Path(temp))
-            timed(timings, "vlm_director", direct, tracks, Path(temp), work / "director_v5.log",
-                  options.director_endpoint, options.director_model)
-            visual_stage("point_tracking",track_action,tracks,Path(temp))
-            save(work / "tracks_v5.json", tracks)
-            plan = timed(timings, "planning", make_plan, tracks, options.style)
-            timed(timings, "qc_first_pass", audit, plan, tracks)
-            plan["vlm_critique"] = timed(timings,"vlm_critique",critique,plan,tracks,Path(temp),
-                                       work/"critique_v5.log",options.director_endpoint,
-                                       options.director_model)
-            qc = timed(timings,"qc_final",lambda: audit(plan,tracks,repair=False))
-            save(work / "qc_report.json", qc)
+            meta = stage("ingest",lambda:ingest_proxies(source,options.start,options.duration,folder),
+                         required=[folder/name for name in ("frames.rgb","proxy.mp4","edit_proxy.mp4")])
+            meta = stage("shot_detection",lambda:detect(meta,folder),artifact="shots.json")
+            meta.update(stage("audio_intelligence",lambda:audio_intelligence(meta,folder),
+                              artifact="audio_intel.json",required=[folder/"vocals.wav"] if meta["audio"] else []))
+            tracks = stage("tracking_asd",lambda:analyze(meta,folder,checkpoint.journal("tracking_asd")))
+            visual = {}
+            def assess():
+                inspect(tracks,folder,visual,checkpoint)
+                return {"tracks":tracks,"timings":visual}
+
+            result = stage("visual_intelligence",assess)
+            timings.update(result["timings"])
+            tracks = result["tracks"]
+            tracks = stage("pose_focus",lambda:inspect_pose(tracks,folder,checkpoint.journal("pose_focus")))
+            tracks = stage("vlm_director",lambda:direct(tracks,folder,work/"director_v6.log",
+                           options.director_endpoint,options.director_model,checkpoint.journal("vlm_director")))
+            tracks = stage("point_tracking",lambda:track_action(tracks,folder,checkpoint.journal("point_tracking")))
+            tracks = tracks_contract(tracks).model_dump(mode="json",exclude_none=True)
+            save(work/"tracks_v6.json",tracks)
+
+            def finish_plan():
+                candidate = timed(timings,"planning",make_plan,tracks,options.style)
+                timed(timings,"qc_first_pass",audit,candidate,tracks)
+                candidate["vlm_critique"] = timed(timings,"vlm_critique",critique,candidate,tracks,folder,
+                    work/"critique_v6.log",options.director_endpoint,options.director_model)
+                return {"plan":candidate,"timings":{name:timings[name] for name in
+                        ("planning","qc_first_pass","vlm_critique")}}
+
+            result = stage(f"framing_{options.style}",finish_plan)
+            timings.update(result["timings"])
+            ai = plan_contract(result["plan"]).model_dump(mode="json",exclude_none=True)
+            plan = ai
             if plan_path.is_file():
                 prior = read(plan_path)
-                if prior.get("version")==3 and not (work/"reframe_plan_v3.json").is_file():
-                    save(work/"reframe_plan_v3.json",prior)
-                    old_ai = work/"reframe_plan_ai.json"
-                    if old_ai.is_file():
-                        save(work/"reframe_plan_ai_v3.json",read(old_ai))
-                if prior.get("version",1)<3 and not (work/"reframe_plan_v1.json").is_file():
-                    save(work/"reframe_plan_v1.json",prior)
-                elif any(e.get("source")=="manual_ui" or e.get("approved")
-                         for e in prior["entries"]):
+                same_span = all(prior[k]==ai[k] for k in ("first","frames","source","fps"))
+                edited = (frame_count(prior)<prior["frames"] or any(
+                    e.get("source")=="manual_ui" or e.get("approved") or e.get("manual_flag")
+                    for e in prior["entries"]))
+                if prior.get("version")==5 and not (work/"reframe_plan_v5.json").exists():
+                    save(work/"reframe_plan_v5.json",prior)
+                    if (work/"reframe_plan_ai.json").is_file():
+                        save(work/"reframe_plan_ai_v5.json",read(work/"reframe_plan_ai.json"))
+                if edited:
                     from time import time_ns
 
                     save(work/f"reframe_plan_edit_backup_{time_ns()}.json",prior)
-            save(work / "reframe_plan_ai.json", plan)
-            save(plan_path, plan)
-        timings["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated()/2**20, 1)
+                    if same_span:
+                        from studio.server import preserve_edits
+
+                        plan = {**ai,"entries":preserve_edits(prior,ai)}
+            qc = timed(timings,"qc_final",lambda:audit(plan,tracks,repair=False))
+            save(work/"qc_report.json",QCReport.model_validate(qc).model_dump(mode="json"))
+            save(work/"reframe_plan_ai.json",ai)
+            save(plan_path,plan)
+            if options.benchmark_ai:
+                plan = ai
+        timings["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated()/2**20,1)
         timings["peak_device_mib"] = peak_device(work)
     flags = [entry for entry in plan["entries"] if entry["needs_review"]]
-    report = dict(source=str(source), first=plan["first"], frames=plan["frames"],
+    report = dict(source=str(source), first=plan["first"], frames=frame_count(plan),
+                  source_range_frames=plan["frames"],
                   shots=len({entry["shot_id"] for entry in plan["entries"]}),
                   entries=len(plan["entries"]), flagged_shots=len({e["shot_id"] for e in flags}),
                   flagged_entries=len(flags), timings=timings)
+    report["resumed_stages"] = checkpoint.reused if checkpoint else []
     if plan.get("version", 1) >= 2:
         report["director"] = plan.get("director_summary")
         report["analysis"] = plan.get("analysis_timings")
@@ -149,7 +188,12 @@ def run(source, options):
         report["shot_decode_seconds"] = plan.get("shot_decode_seconds")
         report["proxy_decode"] = plan.get("proxy_decode")
         if (work/"qc_report.json").is_file():
-            qc = read(work/"qc_report.json")
+            if options.benchmark_ai:
+                from pipeline.qc import timeline_report
+
+                qc = timeline_report(plan)
+            else:
+                qc = read(work/"qc_report.json")
             report["qc"] = qc["breakdown"]
             report["crop_empty_space"] = qc.get("crop_empty_space")
             report["crop_subject_coverage"] = qc.get("crop_subject_coverage")
@@ -158,20 +202,47 @@ def run(source, options):
         from pipeline.export_size import estimate
         from pipeline.render import render
 
-        output = work / (f"vertical_v{version}.mp4" if version>=2 else "vertical.mp4")
+        suffix = "_benchmark" if options.benchmark_ai else ""
+        output = work / (f"vertical_v{version}{suffix}.mp4" if version>=2 else "vertical.mp4")
         quality = "lossless" if options.lossless else options.quality
         prediction = estimate(plan,quality,options.normalize_audio,options.sharpen_zoom)
         capture = gpu_samples(work,append=True) if version>=5 else nullcontext()
         with capture:
-            timed(timings, "rendering", lambda:render(plan,output,options.normalize_audio,quality=quality,
-                                                     sharpen_zoom=options.sharpen_zoom))
+            def export():
+                backend = render(plan,output,options.normalize_audio,quality=quality,
+                                 sharpen_zoom=options.sharpen_zoom)
+                stat = output.stat()
+                return {"backend":backend,"bytes":stat.st_size,"mtime_ns":stat.st_mtime_ns}
+
+            if checkpoint:
+                hasher = sha256(json.dumps([plan,quality,options.normalize_audio,options.sharpen_zoom,suffix],
+                                           sort_keys=True).encode())
+                for module in ("render.py","nvenc.py","geometry.py"):
+                    hasher.update((Path("pipeline")/module).read_bytes())
+                signature = hasher.hexdigest()[:16]
+                key = f"render_{signature}"
+                cached = checkpoint.folder/f"{key}.json"
+                if output.is_file() and cached.is_file():
+                    stat,prior = output.stat(),read(cached)
+                    if (stat.st_size,stat.st_mtime_ns)!=(prior["bytes"],prior["mtime_ns"]):
+                        checkpoint.state["stages"].pop(key,None)
+                state = checkpoint.stage(timings,key,export,required=[output])
+                timings["rendering"] = timings.pop(key)
+            else:
+                state = timed(timings,"rendering",export)
+            report["render_backend"] = state["backend"]
         if version>=5:
             timings["peak_device_mib"] = peak_device(work)
         report["export_size"] = {**prediction,"actual_bytes":output.stat().st_size}
         report["quality"] = quality
         report["output"] = str(output)
+    report["elapsed"] = round(perf_counter()-began,3)
+    if version>=6:
+        report = RunReport.model_validate(report).model_dump(mode="json")
     print(json.dumps(report, indent=2), flush=True)
-    save(work / (f"run_report_v{version}.json" if version>=2 else "run_report.json"), report)
+    suffix = "_benchmark" if options.benchmark_ai else ""
+    save(work / (f"run_report_v{version}{suffix}.json" if version>=2 else "run_report.json"), report)
+    return report
 
 
 def main():
@@ -186,6 +257,15 @@ def main():
     parser.add_argument("--lossless",action="store_true",help="Export literal lossless RGB H.264")
     parser.add_argument("--style",choices=STYLES,default="cinema_balanced")
     parser.add_argument("--sharpen-zoom",action="store_true",help="Apply luma detail recovery to zoomed and 720p shots")
+    parser.add_argument("--resume",action=argparse.BooleanOptionalAction,default=True,
+                        help="Resume cached stages for the same input and analysis options")
+    parser.add_argument("--force-reanalyze",action="store_true",help="Start a fresh analysis checkpoint")
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--keep-cache",action="store_true",help="Keep checkpoints and proxies (default)")
+    cache.add_argument("--clean-cache",action="store_true",help="Clear project checkpoints before analysis")
+    parser.add_argument("--workers-io",type=int,default=2,help="Concurrent batch input probes")
+    parser.add_argument("--benchmark-ai",action="store_true",
+                        help="Export the complete AI plan separately and retain Studio edits")
     parser.add_argument("--director-endpoint", help="Alternate loopback OpenAI-compatible VLM server")
     parser.add_argument("--director-model", default="Qwen3-VL-8B-Instruct",
                         help="Model name for an alternate director server")
@@ -199,6 +279,12 @@ def main():
         parser.error("Start must be nonnegative and duration must be positive")
     if (options.render_only or options.serve_ui or options.studio) and (options.start or options.duration is not None):
         parser.error("The existing plan defines the time range")
+    if options.workers_io<1:
+        parser.error("--workers-io must be positive")
+    if options.benchmark_ai and (options.render_only or options.analyze_only or options.serve_ui or options.studio):
+        parser.error("--benchmark-ai requires analysis and export")
+    if (options.render_only or options.serve_ui or options.studio) and (options.force_reanalyze or options.clean_cache):
+        parser.error("Cache regeneration requires analysis")
     try:
         sources = inputs(options.input)
     except ValueError as exc:
@@ -234,8 +320,27 @@ def main():
     mpl_config = Path("third_party/runtime/matplotlib")
     mpl_config.mkdir(parents=True, exist_ok=True)
     os.environ["MPLCONFIGDIR"] = str(mpl_config)
-    for source in sources:
-        run(source, options)
+    if len(sources)==1:
+        run(sources[0],options)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from pipeline.media import streams
+
+    results = []
+    with ThreadPoolExecutor(max_workers=options.workers_io) as executor:
+        probes = {source:executor.submit(streams,source) for source in sources}
+        for source,probe in probes.items():
+            try:
+                if not any(row["codec_type"]=="video" for row in probe.result()):
+                    raise ValueError("Source contains no video stream")
+                report = run(source,options)
+                results.append({"source":str(source),"status":"complete","report":report})
+            except Exception as exc:
+                results.append({"source":str(source),"status":"failed","error":str(exc)})
+                print(f"{source}: {exc}",flush=True)
+    save(Path("work/batch_report.json"),{"projects":results})
+    if any(row["status"]=="failed" for row in results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

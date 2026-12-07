@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { activateProject, api, at, basicPose, clamp, clampPose, interpolation, normalTime, pose, transforms } from './model'
+import { activateProject, api, at, basicPose, clampPose, interpolation, normalTime, pose, transforms } from './model'
 import type { Entry, Keyframe, Layout, Media, Plan, Pose, Project, Style } from './model'
 
 type Draft = { id: number; index: number; point: Pose; node?: number }
@@ -25,6 +25,11 @@ let inflight: Promise<void> | undefined
 let nonce = 0
 
 export const current = (s: State) => s.entries.find(e => e.id === s.selected)
+export const canDeleteShot = (s: State) => s.selected!==undefined&&!s.working
+export function canMerge(s: State) {
+  const index = s.entries.findIndex(e=>e.id===s.selected)
+  return index>=0 && s.entries[index+1]?.start===s.entries[index].end+1
+}
 export const matches = (e:Entry, scope:State['scope'], filter:string) => filter ?
   e.qc_flags?.includes(filter) || e.flag_reason===filter :
   scope==='all' || e.needs_review
@@ -40,8 +45,9 @@ export async function load(id?:string) {
     version = project.revision
     const entries = project.plan.entries
     const e = entries.find(e => e.needs_review) ?? entries[0]
-    set({ project, media:project.media, entries, frame:e?.start ?? 0, selected:e?.id,
-      seek:{frame:e?.start ?? 0,nonce:++nonce}, committed:version,
+    const frame = e?.start ?? project.plan.first
+    set({ project, media:project.media, entries, frame, selected:e?.id,
+      seek:{frame,nonce:++nonce}, committed:version,
       trackMode:false, playing:false, filter:'', draft:undefined, error:undefined,
       history:{past:[],future:[]} })
   } catch (error) { set({ error:String(error) }) }
@@ -76,7 +82,8 @@ function queue(immediate = true) {
 }
 function replace(entries: Entry[], immediate=true) {
   const s=get()
-  set({entries, selected:at(entries,s.frame)?.id, draft:undefined,
+  if(s.working)return
+  set({entries, ...selection(entries,s.frame), draft:undefined,
     history:{past:[...s.history.past.slice(-99),s.entries],future:[]}})
   queue(immediate)
 }
@@ -95,15 +102,29 @@ function tag(e:Entry):Entry {
   return {...e,qc_flags:flags,needs_review,flag_reason:needs_review?flags[0]:null}
 }
 const manual = (e:Entry): Entry => tag({...e,source:'manual_ui',approved:false,qc_flags:[]})
+function selection(entries:Entry[],frame:number,backward=false) {
+  const row = at(entries,frame)
+  if(row)return {frame,selected:row.id}
+  const after = entries.find(e=>e.start>frame),before = entries.findLast(e=>e.end<frame)
+  if((backward||!after)&&before)return {frame:before.end,selected:before.id}
+  return {frame:after?.start??frame,selected:after?.id}
+}
 export function go(frame: number) {
-  const {project,entries}=get()
-  if (!project) return
-  const target=clamp(Math.round(frame),0,(project.plan.source_frames ?? project.plan.first+project.plan.frames)-1)
-  set({frame:target,selected:at(entries,target)?.id,seek:{frame:target,nonce:++nonce},draft:undefined})
+  const s=get()
+  if (!s.entries.length) return
+  const target=selection(s.entries,Math.round(frame),frame<s.frame)
+  set({...target,seek:{frame:target.frame,nonce:++nonce},draft:undefined})
 }
 export function tick(frame: number) {
   const s=get()
-  if (frame!==s.frame) set({frame,selected:at(s.entries,frame)?.id})
+  if(frame===s.frame||!s.entries.length)return
+  const row = at(s.entries,frame)
+  if(row) {
+    set({frame,selected:row.id})
+  } else {
+    if(frame>s.entries.at(-1)!.end)set({playing:false})
+    go(frame)
+  }
 }
 export function navigate(delta: number, flagged = false) {
   const s=get(), entries=flagged?s.entries.filter(e=>e.needs_review):visible(s)
@@ -120,7 +141,9 @@ export function history(undo: boolean) {
   if(s.working)return
   const entries=undo?past.at(-1):future[0]
   if (!entries) return
-  set({entries,selected:at(entries,s.frame)?.id,draft:undefined,
+  const target=selection(entries,s.frame)
+  set({entries,...target,draft:undefined,playing:false,trackMode:false,
+    seek:{frame:target.frame,nonce:++nonce},
     history:undo?{past:past.slice(0,-1),future:[s.entries,...future]}
       :{past:[...past,s.entries],future:future.slice(1)}})
   queue()
@@ -132,8 +155,8 @@ export function setLayout(mode: Layout, toggle=false) {
   update(e=>{
     const layout=toggle && e.mode===mode?'crop':mode
     return manual({...e,mode:layout,...(layout==='split_stack'?{
-      top_box:e.top_box ?? clampPose(plan,{x:.32,y:.5,zoom:1},true),
-      bottom_box:e.bottom_box ?? clampPose(plan,{x:.68,y:.5,zoom:1},true),
+      top_box:e.top_box ?? clampPose(plan,{x:.32,y:.5,zoom:1},true,e),
+      bottom_box:e.bottom_box ?? clampPose(plan,{x:.68,y:.5,zoom:1},true,e),
     }:{})})
   })
 }
@@ -150,7 +173,7 @@ export function keyframe() {
 export function placement(p:Pose,index:number,draft=false,debounce=false) {
   const s=get(), e=current(s)
   if (!e || !s.project || e.mode==='blur_fit') return
-  const point=clampPose(s.project.plan,p,e.mode==='split_stack')
+  const point=clampPose(s.project.plan,p,e.mode==='split_stack',e)
   if (draft) { set({draft:{id:e.id,index,point}}); return }
   update(row=>manual(row.mode==='split_stack'?{...row,[index?'bottom_box':'top_box']:point}
     :interpolation(row)!=='static' && row.keyframes?.length?addKey(row,s.frame,point):{...row,...point}),!debounce)
@@ -179,10 +202,25 @@ export function split() {
 }
 export function merge() {
   const s=get(), i=s.entries.findIndex(e=>e.id===s.selected), a=s.entries[i], b=s.entries[i+1]
-  if (!a || !b) return
+  if (!a || !b || b.start!==a.end+1) return
   const ratio=(a.end-a.start)/Math.max(1,b.end-a.start)
   replace([...s.entries.slice(0,i),manual({...a,end:b.end,
     keyframes:a.keyframes?.map(k=>({...k,t_norm:k.t_norm*ratio}))}),...s.entries.slice(i+2)])
+}
+export function deleteShot() {
+  const s=get()
+  if(!canDeleteShot(s))return
+  const entries = s.entries.filter(e=>e.id!==s.selected)
+  set({playing:false,trackMode:false})
+  replace(entries)
+  go(get().frame)
+}
+
+export function restoreTimeline() {
+  const s=get()
+  if(s.entries.length||!s.project?.baseline.length)return
+  replace(s.project.baseline)
+  go(get().frame)
 }
 export function reset() {
   const s=get(), e=current(s)
@@ -193,6 +231,8 @@ export function reset() {
 }
 export const clearKeys=()=>{const s=get(); update(e=>manual({...e,...(e.keyframes?.length?pose(e,s.frame):basicPose(e)),keyframes:[],interpolation:'static'}))}
 export const flag = () => update(e=>tag({...e,manual_flag:!e.manual_flag}))
+export const applySplitSuggestion = () => update(e=>e.flag_reason==='WIDE_TWO_SHOT'&&e.suggested_split_stack
+  ?manual({...e,...e.suggested_split_stack,mode:'split_stack'}):e)
 export function toggleTracking() {
   const s=get()
   if(current(s)&&!s.working)set({trackMode:!s.trackMode,playing:false})
@@ -200,7 +240,7 @@ export function toggleTracking() {
 export function editNode(t:number,p:Pose) {
   const plan=get().project?.plan
   if(!plan)return
-  const position=clampPose(plan,p,false)
+  const position=clampPose(plan,p,false,current(get()))
   update(e=>manual({...e,keyframes:e.keyframes?.map(k=>k.t_norm===t?{...k,...position}:k)}))
 }
 export async function trackObject(x:number,y:number) {
@@ -226,7 +266,7 @@ export async function replan(style:Style) {
     await flush()
     const result=await api<{revision:string;plan:Plan;baseline:Entry[]}>('/api/replan','POST',{revision:version,style})
     version=result.revision
-    set({committed:version,entries:result.plan.entries,selected:at(result.plan.entries,get().frame)?.id,
+    set({committed:version,entries:result.plan.entries,...selection(result.plan.entries,get().frame),
       project:{...s.project,revision:version,plan:result.plan,baseline:result.baseline},
       history:{past:[],future:[]}})
   } catch(error){set({error:String(error)})}

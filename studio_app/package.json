@@ -1,7 +1,7 @@
 {
   "name": "reframer-studio",
   "private": true,
-  "version": "5.0.0",
+  "version": "6.0.0",
   "type": "module",
   "scripts": { "dev": "vite", "build": "tsc --noEmit && vite build" },
   "dependencies": {

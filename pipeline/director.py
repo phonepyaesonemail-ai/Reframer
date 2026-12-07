@@ -3,7 +3,7 @@ import json
 import os
 import socket
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from fractions import Fraction
 from pathlib import Path
 from time import monotonic, sleep
@@ -17,27 +17,18 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .intelligence import sampled_frames
-from .geometry import compose
+from .geometry import active_rect, compose, crop_active, scaled_rect
 from .planner import solve_entry
 from .qc import CRITIQUE_FLAGS, measure
 from .subjects import candidate_groups, choose, rank
+from .schemas import Direction
+from .video_io import FrameReader
 
 MODEL_NAME = "Qwen3-VL-8B-Instruct"
 MODEL_DIR = Path("third_party/models/qwen3-vl")
 MODEL = MODEL_DIR / "model-Q4_K_M.gguf"
 PROJECTOR = MODEL_DIR / "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf"
 SIGNED_SERVER = Path("third_party/runtime/ollama/lib/ollama/llama-server.exe")
-
-
-class Direction(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    shot_intent: Literal["dialogue_speaker", "silent_reaction", "action_focus",
-                         "group_wide", "establishing_wide", "title_or_text"]
-    selected_track_id: int | None
-    gaze_direction: Literal["left", "center", "right"]
-    layout: Literal["crop", "blur_fit"]
-    confidence: float = Field(ge=0, le=1)
-    reason: str = Field(min_length=1, max_length=200)
 
 
 class Critique(BaseModel):
@@ -125,8 +116,8 @@ def inference_backend(log_path, endpoint, model_name):
         yield complete
 
 
-def contact_sheet(capture, shot, proxy_count):
-    frames = sampled_frames(capture, shot, proxy_count)
+def contact_sheet(reader,shot,tracks):
+    frames = sampled_frames(reader,shot,tracks)
     groups = candidate_groups(shot)
     ordered = sorted(groups, key=lambda key:rank(shot,key,groups[key]),reverse=True)
     matches, telemetry = {}, {}
@@ -196,6 +187,7 @@ def classify(complete,jpeg,labels,telemetry,previous,wide_text):
     )
     schema = Direction.model_json_schema()
     schema["properties"]["selected_track_id"] = {"enum":[*labels,None]}
+    schema["required"].append("selected_track_id")
     response = complete([{"role":"user","content":[
         {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(jpeg).decode()}},
         {"type":"text","text":prompt}]}],schema)
@@ -205,37 +197,41 @@ def classify(complete,jpeg,labels,telemetry,previous,wide_text):
     return decision.model_dump()
 
 
-def direct(tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
+def direct(tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME,journal=None):
     count = len(tracks["shots"])
     tracks["director_summary"] = {"requested":count,"classified":0}
     previous = dict(prev_intent=None,prev_crop_x=.5,prev_cast_id=None)
-    capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
-    try:
-        proxy_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        if proxy_count < 1:
-            raise RuntimeError("Could not open proxy for director")
-        with inference_backend(log_path,endpoint,model_name) as complete:
-            for i,shot in enumerate(tracks["shots"],1):
-                jpeg,labels,telemetry = contact_sheet(capture,shot,proxy_count)
+    with FrameReader(tmp/"proxy.mp4",cache=64) as reader, ExitStack() as stack:
+        complete = None
+        for i,shot in enumerate(tracks["shots"]):
+            if journal and (row:=journal.restore(i,shot)):
+                previous = row["state"]
+            else:
+                if complete is None:
+                    complete = stack.enter_context(inference_backend(log_path,endpoint,model_name))
+                jpeg,labels,telemetry = contact_sheet(reader,shot,tracks)
                 try:
                     shot["direction"] = classify(complete,jpeg,labels,telemetry,previous,shot["has_wide_text"])
                     shot["direction_subjects"] = labels
-                    tracks["director_summary"]["classified"]+=1
                 except (URLError,TimeoutError,ValidationError,ValueError,KeyError,IndexError) as exc:
                     shot["direction_error"] = str(exc)
                     print(f"Director flagged shot {i-1}: {exc}",flush=True)
                 _,group = choose(shot)
                 guess = float(np.median([d["x"] for d in group])) if group else .5
-                half = tracks["crop_w"]/tracks["width"]/2
+                _,_,w,h = active_rect(tracks,shot)
+                half = h*9/16/w/2
                 previous = dict(prev_intent=(shot.get("direction") or {}).get("shot_intent"),
                                 prev_crop_x=round(float(np.clip(guess,half,1-half)),4),
                                 prev_cast_id=group[0].get("cast_id") if group else None)
-                if i%5==0 or i==count:
-                    print(f"Director processed {i}/{count} shots",flush=True)
-    finally:
-        capture.release()
+                if journal:
+                    journal.save(i,shot,previous)
+            if shot.get("direction"):
+                tracks["director_summary"]["classified"]+=1
+            if (i+1)%5==0 or i+1==count:
+                print(f"Director processed {i+1}/{count} shots",flush=True)
     if count and not tracks["director_summary"]["classified"]:
         raise RuntimeError("The VLM did not return any valid shot directions")
+    return tracks
 
 
 def critique_sheet(capture, plan, entry):
@@ -243,12 +239,12 @@ def critique_sheet(capture, plan, entry):
     rows = []
     for fraction in (.12,.5,.88):
         frame = entry["start"]+round((entry["end"]-entry["start"])*fraction)
-        capture.set(cv2.CAP_PROP_POS_FRAMES,round((frame-plan["first"])*25/fps))
-        ok,image = capture.read()
-        if not ok:
-            raise RuntimeError(f"Cannot decode critique frame {frame}")
+        image = capture.read(min(capture.count-1,round((frame-plan["first"])*25/fps)))
         h,w = image.shape[:2]
-        preview = compose(image,{**plan,"active_h":h,"active_y":0,"width":w},entry,frame,(126,224))
+        rect = scaled_rect(plan,entry,w,h)
+        preview = compose(image,{**plan,"height":h,"width":w},{**entry,"active_rect":rect},frame,(126,224))
+        image = crop_active(image,plan,entry)
+        h,w = image.shape[:2]
         source = cv2.resize(image,(318,round(318*h/w)),interpolation=cv2.INTER_AREA)
         row = np.full((224,452,3),22,np.uint8)
         y = (224-source.shape[0])//2
@@ -264,9 +260,7 @@ def critique(plan,tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
     if not candidates:
         return summary
     fps = float(Fraction(plan["fps"]))
-    ratio = plan["active_h"]*9/16/plan["width"]
-    capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
-    try:
+    with FrameReader(tmp/"proxy.mp4",cache=32) as capture:
         with inference_backend(log_path,endpoint,model_name) as complete:
             for entry in candidates:
                 try:
@@ -294,7 +288,8 @@ def critique(plan,tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
                              if entry["start"]<=d["frame"]<=entry["end"]]
                     candidate = {**entry,"mode":fix.layout or "crop"}
                     if candidate["mode"]=="crop":
-                        solve_entry(candidate,shot,group,ratio,fps,plan["style"],fix.model_dump())
+                        _,_,w,h = active_rect(plan,entry)
+                        solve_entry(candidate,shot,group,h*9/16/w,fps,plan["style"],fix.model_dump())
                     else:
                         candidate.pop("keyframes",None)
                         candidate["interpolation"] = "static"
@@ -315,6 +310,4 @@ def critique(plan,tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
                 except (URLError,TimeoutError,ValidationError,ValueError,KeyError,IndexError,RuntimeError) as exc:
                     entry["critique_error"] = str(exc)
                     summary["errors"] += 1
-    finally:
-        capture.release()
     return summary

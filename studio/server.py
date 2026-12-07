@@ -14,7 +14,7 @@ import cv2
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from pipeline.media import read, save
 from pipeline.export_size import estimate, observed_size
@@ -22,45 +22,19 @@ from pipeline.geometry import compose, recover_detail
 from pipeline.planner import plan as make_plan
 from pipeline.qc import apply_tags, audit, timeline_report
 from pipeline.render import RenderCancelled, render, run_ffmpeg, validate
+from pipeline.schemas import PlanEntry, QCReport, Style, load_tracks, plan_contract
+from pipeline.timeline import source_spans
+from pipeline.video_io import FrameReader, render_source
 from .project import trim_path
+from .tracker_worker import TrackerWorker
 
 DIST = Path("studio_app/dist")
 WORK = Path("work")
-StyleName = Literal["cinema_balanced","dynamic_action","dialogue_tight","documentary_steady"]
-
-
-class Pose(BaseModel):
-    x: float = Field(ge=0, le=1)
-    y: float = Field(ge=0, le=1)
-    zoom: float = Field(ge=1, le=1.4)
-
-
-class Keyframe(Pose):
-    t_norm: float = Field(ge=0, le=1)
-
-
-class Entry(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    id: int = Field(ge=0)
-    shot_id: int = Field(ge=0)
-    start: int = Field(ge=0)
-    end: int = Field(ge=0)
-    mode: Literal["crop", "blur_fit", "split_stack"]
-    source: str = "ai"
-    x: float = Field(default=.5, ge=0, le=1)
-    y: float = Field(default=.5, ge=0, le=1)
-    zoom: float = Field(default=1., ge=1, le=1.4)
-    interpolation: Literal["static", "linear", "ease_in_out"] = "static"
-    keyframes: list[Keyframe] = []
-    top_box: Pose | None = None
-    bottom_box: Pose | None = None
-    approved: bool = False
-    needs_review: bool
 
 
 class PlanEdit(BaseModel):
     revision: str
-    entries: list[Entry]
+    entries: list[PlanEntry]
 
 
 class Export(BaseModel):
@@ -79,7 +53,7 @@ class TrackObject(BaseModel):
 
 class Replan(BaseModel):
     revision: str
-    style: StyleName
+    style: Style
 
 
 class MediaResponse(FileResponse):
@@ -122,15 +96,21 @@ class StudioProject:
         self.source = Path(plan["source"])
         self.lock = Lock()
         self.thumb_lock = Lock()
+        self.read_lock = Lock()
+        self.readers = {}
+        self.tracker = None
         self.closed = Event()
         self.media = {"proxy":"pending","waveform":"pending"}
         self.workers = []
         self.job = {"state":"idle"}
         self.cancel = Event()
-        self.proxy = self.work/"edit_proxy.mp4"
-        tracks = next((self.work/f"tracks_v{version}.json" for version in (5,3)
-                       if (self.work/f"tracks_v{version}.json").is_file()),None)
-        self.tracks = read(tracks) if tracks else None
+        proxy = Path(plan["edit_proxy"]) if plan.get("edit_proxy") else None
+        self.proxy = proxy if proxy and proxy.is_file() else self.work/"edit_proxy.mp4"
+        self.proxy_origin = plan.get("proxy_origin",0) if proxy==self.proxy else 0
+        self.media["frame_origin"] = self.proxy_origin
+        if proxy==self.proxy:
+            self.media["proxy"] = "ready"
+        self.tracks = load_tracks(self.work)
         self.signals = self.tracks["shots"] if self.tracks else []
         stat = self.source.stat()
         self.fingerprint = {"source":str(self.source),"bytes":stat.st_size,
@@ -142,16 +122,29 @@ class StudioProject:
         worker.start()
 
     def prepare(self):
-        self.background(self.build_proxy)
+        if self.media["proxy"]=="ready":
+            self.background(self.prepare_thumbnails)
+        else:
+            self.background(self.build_proxy)
         self.background(self.build_waveform)
         if self.tracks and self.tracks.get("version",1)>=5:
-            self.background(self.warm_tracking)
+            self.tracker.warm()
 
-    @staticmethod
-    def warm_tracking():
-        import importlib
+    def read_frame(self,path,frame,kind,*,pixel_format="bgr24"):
+        with self.read_lock:
+            current,reader = self.readers.get(kind,(None,None))
+            if current!=path:
+                if reader:
+                    reader.close()
+                reader = FrameReader(path,cache=8 if kind=="program" else 24,pixel_format=pixel_format)
+                self.readers[kind]=(path,reader)
+            return reader.read(frame)
 
-        importlib.import_module("pipeline.point_tracker")
+    def close_readers(self):
+        with self.read_lock:
+            for _,reader in self.readers.values():
+                reader.close()
+            self.readers.clear()
 
     def cached(self, path, stamp):
         return (path.is_file() and stamp.is_file() and read(stamp)==self.fingerprint)
@@ -175,9 +168,31 @@ class StudioProject:
                     partial.replace(self.proxy)
                     save(stamp,self.fingerprint)
             self.media["proxy"]="ready"
+            self.prepare_thumbnails()
         except (RenderCancelled, RuntimeError, OSError, ValueError) as exc:
             self.media["proxy"]="error"
             self.media["proxy_error"]=str(exc)
+
+    def thumbnail(self, entry):
+        folder = self.work/"thumbs"
+        folder.mkdir(exist_ok=True)
+        start,end = entry["start"],entry["end"]
+        path = folder/f"{self.fingerprint['mtime']}-{self.proxy_origin}-{start}-{end}.jpg"
+        with self.thumb_lock:
+            if not path.is_file():
+                frame = self.read_frame(self.proxy,(start+end)//2-self.proxy_origin,"thumb")
+                pixels = cv2.resize(frame,(160,90),interpolation=cv2.INTER_AREA)
+                path.write_bytes(cv2.imencode(".jpg",pixels)[1].tobytes())
+        return path
+
+    def prepare_thumbnails(self):
+        for entry in read(self.path)["entries"]:
+            if self.closed.is_set():
+                break
+            try:
+                self.thumbnail(entry)
+            except (RuntimeError,ValueError,OSError):
+                break
 
     def build_waveform(self):
         import numpy as np
@@ -185,6 +200,12 @@ class StudioProject:
         path = self.work/"waveform.json"
         stamp = self.work/"waveform_source.json"
         try:
+            plan = read(self.path)
+            if self.tracks and self.proxy_origin==plan["first"] and plan.get("edit_proxy"):
+                peaks = self.tracks.get("waveform",{"hz":20,"peaks":[]})
+                save(path,{**peaks,"first":self.proxy_origin})
+                self.media["waveform"]="ready"
+                return
             if not self.cached(path,stamp):
                 peaks=[]
                 if read(self.path)["audio"]:
@@ -209,10 +230,14 @@ class StudioProject:
             if self.job["state"] in {"running","cancelling"}:
                 raise HTTPException(409,"An export is already running")
             plan=read(self.path)
+            try:
+                validate(plan)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from exc
             self.cancel=Event()
             prediction = self.estimate(plan,options)
             self.job={"state":"running","percent":0,"fps":0,"eta":None,
-                      **options.model_dump(),"estimate":prediction}
+                      **options.model_dump(),"estimate":prediction,"revision":revision(plan)}
             self.background(self.export,plan,options,self.cancel,prediction)
             return dict(self.job)
 
@@ -231,10 +256,14 @@ class StudioProject:
             with self.lock:
                 self.job["estimate"] = observed_size(prediction,done,total,size)
         try:
-            render(plan,output,options.normalize_audio,progress,cancel,options.quality,
-                   sharpen_zoom=options.sharpen_zoom,observed=observed)
+            try:
+                self.tracker.begin_export()
+                backend = render(plan,output,options.normalize_audio,progress,cancel,options.quality,
+                                 sharpen_zoom=options.sharpen_zoom,observed=observed)
+            finally:
+                self.tracker.end_export()
             size = output.stat().st_size
-            status={"state":"complete","percent":100,"eta":0,"output":str(output),
+            status={"state":"complete","percent":100,"eta":0,"output":str(output),"backend":backend,
                     "estimate":{**prediction,"bytes":size,"low_bytes":size,"high_bytes":size,
                                 "actual_bytes":size}}
         except RenderCancelled:
@@ -261,13 +290,14 @@ def checked_plan(project, expected):
 
 def persist(project, previous, new):
     try:
-        validate(new)
+        validate(new,allow_empty=True)
+        plan_contract(new)
         json.dumps(new,allow_nan=False)
     except ValueError as exc:
         raise HTTPException(422,str(exc)) from exc
     save(project.path.with_suffix(".json.bak"),previous)
     save(project.path,new)
-    save(project.work/"qc_report.json",timeline_report(new))
+    save(project.work/"qc_report.json",QCReport.model_validate(timeline_report(new)).model_dump(mode="json"))
     return revision(new)
 
 
@@ -277,13 +307,24 @@ def preserve_edits(previous, fresh):
     occupied = {e["id"] for e in manual}
     next_id = max(occupied,default=-1)+1
     result = manual.copy()
+    blocked = manual.copy()
+    cursor = previous["first"]
+    for start,stop in source_spans(previous["entries"]):
+        if cursor<start:
+            blocked.append({"start":cursor,"end":start-1})
+        cursor = stop
+    stop = previous["first"]+previous["frames"]
+    if cursor<stop:
+        blocked.append({"start":cursor,"end":stop-1})
+    blocked.sort(key=lambda e:e["start"])
     index = 0
     for entry in fresh["entries"]:
         first,end = entry["start"],entry["end"]
-        while index<len(manual) and manual[index]["end"]<first:
+        while index<len(blocked) and blocked[index]["end"]<first:
             index += 1
         ranges = []
-        for hold in manual[index:]:
+        for j in range(index,len(blocked)):
+            hold = blocked[j]
             if hold["start"]>end:
                 break
             if hold["start"]>first:
@@ -305,6 +346,8 @@ def preserve_edits(previous, fresh):
 
 def create_app(path, *, project=None):
     initial = project or StudioProject(path)
+    tracker = TrackerWorker()
+    initial.tracker = tracker
     opened = {initial.work.name:initial}
     access = Lock()
 
@@ -331,6 +374,7 @@ def create_app(path, *, project=None):
                 except (OSError,ValueError,KeyError) as exc:
                     raise HTTPException(422,"Cannot open project") from exc
                 opened[project] = candidate
+                candidate.tracker = tracker
                 candidate.prepare()
             return opened[project]
 
@@ -345,6 +389,8 @@ def create_app(path, *, project=None):
                 project.cancel.set()
                 for worker in project.workers:
                     worker.join(timeout=3)
+                project.close_readers()
+            tracker.close()
 
     app=FastAPI(lifespan=lifespan)
     app.state.project=initial
@@ -389,7 +435,7 @@ def create_app(path, *, project=None):
     def update(edit: PlanEdit, project: StudioProject = Depends(resolve_project)):
         with project.lock, plan_lock(project.path):
             previous=checked_plan(project,edit.revision)
-            rows=[entry.model_dump(exclude_none=True) for entry in edit.entries]
+            rows=[entry.model_dump(mode="json",exclude_none=True) for entry in edit.entries]
             ids=set()
             for e in rows:
                 if e["id"] in ids:
@@ -426,19 +472,16 @@ def create_app(path, *, project=None):
 
     @app.post("/api/shot/track-object")
     def track_object(edit: TrackObject, project: StudioProject = Depends(resolve_project)):
-        from pipeline.point_tracker import track_point_in_shot
-
         plan = checked_plan(project,edit.revision)
         entry = next((e for e in plan["entries"] if e["id"]==edit.id),None)
         if entry is None:
             raise HTTPException(404,"Shot not found")
-        source = project.source
+        source,origin = render_source(plan)
         if project.media["proxy"]=="ready":
-            source = project.proxy
+            source,origin = project.proxy,project.proxy_origin
         try:
-            keyframes = track_point_in_shot(source,entry["start"],entry["end"],edit.seed_t_norm,
-                                          edit.seed_x_norm,edit.seed_y_norm,geometry=plan,
-                                          style=plan.get("style","cinema_balanced"))
+            keyframes = project.tracker.track(source,entry,(edit.seed_t_norm,edit.seed_x_norm,edit.seed_y_norm),
+                                              plan,origin)
         except (RuntimeError,ValueError,OSError) as exc:
             raise HTTPException(422,str(exc)) from exc
         with project.lock, plan_lock(project.path):
@@ -459,16 +502,20 @@ def create_app(path, *, project=None):
         entry = next((e for e in plan["entries"] if e["id"]==entry_id and e["start"]<=frame<=e["end"]),None)
         if entry is None:
             raise HTTPException(404,"Program frame not found")
-        capture = cv2.VideoCapture(str(project.source))
+        path,origin = render_source(plan)
         try:
-            capture.set(cv2.CAP_PROP_POS_FRAMES,frame)
-            ok,image = capture.read()
-        finally:
-            capture.release()
-        if not ok:
-            raise HTTPException(422,"Cannot decode native program frame")
-        pixels = compose(image,plan,entry,frame,sharpen=sharpen and recover_detail(plan,entry))
-        return Response(cv2.imencode(".png",pixels,[cv2.IMWRITE_PNG_COMPRESSION,1])[1].tobytes(),
+            if plan.get("version",1)>=6 and not (plan["width"]%2 or plan["height"]%2):
+                from pipeline.nvenc import preview_nv12
+
+                image = project.read_frame(path,frame-origin,"program",pixel_format="nv12")
+                png = preview_nv12(image,plan,entry,frame,sharpen)
+            else:
+                image = project.read_frame(path,frame-origin,"program")
+                pixels = compose(image,plan,entry,frame,sharpen=sharpen and recover_detail(plan,entry))
+                png = cv2.imencode(".png",pixels,[cv2.IMWRITE_PNG_COMPRESSION,1])[1].tobytes()
+        except (ValueError,RuntimeError) as exc:
+            raise HTTPException(422,str(exc)) from exc
+        return Response(png,
                         media_type="image/png",headers={"Cache-Control":"private, max-age=3600"})
 
     @app.get("/api/media/status")
@@ -495,23 +542,10 @@ def create_app(path, *, project=None):
         entry=next((e for e in plan["entries"] if e["id"]==shot_index),None)
         if entry is None:
             raise HTTPException(404,"Shot not found")
-        folder=project.work/"thumbs"
-        folder.mkdir(exist_ok=True)
-        identity=project.fingerprint["mtime"]
-        thumb_path=folder/f"{identity}-{entry['start']}-{entry['end']}.jpg"
-        with project.thumb_lock:
-            if not thumb_path.is_file():
-                capture=cv2.VideoCapture(str(project.proxy))
-                try:
-                    capture.set(cv2.CAP_PROP_POS_FRAMES,(entry["start"]+entry["end"])//2)
-                    ok,frame=capture.read()
-                    if not ok:
-                        raise HTTPException(422,"Cannot decode thumbnail")
-                    thumb_path.write_bytes(cv2.imencode(".jpg",cv2.resize(frame,(160,90),
-                                           interpolation=cv2.INTER_AREA))[1].tobytes())
-                finally:
-                    capture.release()
-        return FileResponse(thumb_path,media_type="image/jpeg")
+        try:
+            return FileResponse(project.thumbnail(entry),media_type="image/jpeg")
+        except (ValueError,RuntimeError) as exc:
+            raise HTTPException(422,str(exc)) from exc
 
     @app.get("/api/overlay/{shot_id}")
     def overlay(shot_id: int, project: StudioProject = Depends(resolve_project)):

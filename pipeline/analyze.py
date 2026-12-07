@@ -1,6 +1,5 @@
 import gc
 import sys
-import subprocess
 from bisect import bisect_left
 from fractions import Fraction
 from itertools import islice
@@ -14,7 +13,9 @@ from python_speech_features import mfcc
 from scipy.io import wavfile
 
 from .media import ff, seconds
+from .geometry import crop_active
 from .vad import vocal_intervals, waveform
+from .video_io import FrameReader
 
 ASD_THRESHOLD = 0.5
 MODELS = Path("third_party/models")
@@ -49,20 +50,6 @@ class SpeakerModel:
         v = torch.as_tensor(np.stack(faces), device="cuda", dtype=torch.float32)[None]
         av, _ = self.net(a, v)
         return self.head(av).softmax(dim=-1)[:, 1].tolist()
-
-
-def frames(path):
-    capture = cv2.VideoCapture(str(path))
-    if not capture.isOpened():
-        raise RuntimeError(f"Cannot decode {path}")
-    try:
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            yield frame
-    finally:
-        capture.release()
 
 
 def face_chip(gray, box):
@@ -139,26 +126,22 @@ def track_objects(images, yolo, width, height, step=1):
     return output
 
 
-def proxy_slice(path, first, count):
-    capture = cv2.VideoCapture(str(path))
-    try:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, first)
-        for index in range(count):
-            ok, frame = capture.read()
-            if not ok:
-                raise RuntimeError(f"Cannot read proxy frame {first+index}")
-            yield frame
-    finally:
-        capture.release()
+def proxy_slice(reader, first, count, plan, shot):
+    for index in range(first,first+count):
+        yield crop_active(reader.read(index),plan,shot)
 
 
 @torch.inference_mode()
 def separate_vocals(mix_path, vocals_path):
     from demucs.apply import apply_model
+    from demucs.htdemucs import HTDemucs
     from demucs.pretrained import get_model
     from torchaudio.functional import resample
 
-    model = get_model("955717e8", repo=MODELS / "demucs").eval().cuda()
+    with torch.serialization.safe_globals([
+            HTDemucs,Fraction,np.dtype,np.dtypes.Float64DType,
+            (np._core.multiarray.scalar,"numpy.core.multiarray.scalar")]):
+        model = get_model("955717e8", repo=MODELS / "demucs").eval().cuda()
     rate, mix = wavfile.read(mix_path,mmap=True)
     block = len(mix) if len(mix)<=180*rate else 90*rate
     mono = np.empty((len(mix)*16000+rate-1)//rate,dtype=np.int16)
@@ -186,82 +169,57 @@ def separate_vocals(mix_path, vocals_path):
     return mono
 
 
-def make_proxy(meta, tmp, fps):
-    proxy, mix = tmp / "proxy.mp4", tmp / "mix.wav"
-    width = min(640, meta["width"]) // 2 * 2
-    full_h = max(2, round(width * meta["height"] / meta["width"] / 2) * 2)
-    height = max(2, round(full_h * meta["active_h"] / meta["height"] / 2) * 2)
-    top = min(full_h-height, round(full_h * meta["active_y"] / meta["height"] / 2) * 2)
-    count = max(1, round(Fraction(meta["frames"]*25, 1) / fps))
-    common = ["-loglevel", "error", "-ss", seconds(meta["first"], fps)]
-    encode = ["-map", "0:v:0", "-frames:v", count, "-c:v", "h264_nvenc",
-              "-preset", "p1", "-cq", 18, "-g", 25, proxy]
-    audio = (["-map", "0:a:0", "-t", seconds(meta["frames"], fps),
-              "-ac", 2, "-ar", 44100, "-c:a", "pcm_s16le", mix] if meta["audio"] else [])
-    filters = f"fps=25:start_time=0,scale_cuda={width}:{full_h}:format=nv12"
-    if height != full_h:
-        filters += f",hwdownload,format=nv12,crop={width}:{height}:0:{top}"
-    filters += ",setsar=1"
-    try:
-        ff([*common, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-            "-i", meta["source"], "-vf", filters, *encode, *audio], stderr=subprocess.PIPE)
-        meta["proxy_decode"] = "nvdec"
-    except subprocess.CalledProcessError as exc:
-        print(f"Proxy is using CPU decode: {exc.stderr.decode(errors='replace').strip()}", flush=True)
-        meta["proxy_decode"] = "cpu_fallback"
-        ff([*common, "-i", meta["source"], "-vf",
-            f"fps=25:start_time=0,scale={width}:{full_h},crop={width}:{height}:0:{top},setsar=1",
-            *encode, *audio])
-    return proxy, mix, width, height, count
+def audio_intelligence(meta,folder):
+    began = perf_counter()
+    if not meta["audio"]:
+        return {"analysis_timings":{"vocals":0.,"vad_waveform":0.}}
+    audio = separate_vocals(folder/"mix.wav",folder/"vocals.wav")
+    gc.collect()
+    torch.cuda.empty_cache()
+    vocal_time = perf_counter()-began
+    began = perf_counter()
+    fps = Fraction(meta["fps"])
+    rate, source_audio = wavfile.read(folder/"mix.wav",mmap=True)
+    voice = vocal_intervals(audio,fps,meta["first"],meta["frames"])
+    peaks = waveform(source_audio,rate)
+    return dict(vocal_intervals=voice,waveform=peaks,audio_analysis="htdemucs_vocals",
+                analysis_timings={"vocals":round(vocal_time,3),"vad_waveform":round(perf_counter()-began,3)})
 
 
-def analyze(meta, tmp):
+def analyze(meta, folder, journal=None):
     from ultralytics import YOLO
 
     cv2.setNumThreads(2)
     fps = Fraction(meta["fps"])
-    started = perf_counter()
-    proxy, mix, width, height, count = make_proxy(meta, tmp, fps)
-    proxy_time = perf_counter()-started
-    started = perf_counter()
-    audio = separate_vocals(mix, tmp / "vocals.wav") if meta["audio"] else None
-    gc.collect()
-    torch.cuda.empty_cache()
-    vocal_time = perf_counter()-started
-    print(f"Single proxy {proxy_time:.2f}s, Demucs vocals {vocal_time:.2f}s", flush=True)
-    speaker = SpeakerModel()
-    face_detector = YOLO(str(MODELS / "yolov8n-face.pt"))
-    meta.update(version=3, asd_weights=str(speaker.weights),
-                audio_analysis="htdemucs_vocals" if meta["audio"] else None,
-                analysis_timings={"proxy": round(proxy_time, 3), "vocals": round(vocal_time, 3)})
-    started = perf_counter()
-    if audio is not None:
-        meta["vocal_intervals"] = vocal_intervals(audio, fps, meta["first"], meta["frames"])
-        rate, source_audio = wavfile.read(mix, mmap=True)
-        meta["waveform"] = waveform(source_audio, rate)
-    meta["analysis_timings"]["vad_waveform"] = round(perf_counter()-started, 3)
-    native = [meta["first"] + min(meta["frames"]-1, round(i*fps/25)) for i in range(count)]
-    yolo = None
-    stream = frames(proxy)
-    try:
-        for number, shot in enumerate(meta["shots"], 1):
-            first = bisect_left(native, shot["start"])
-            stop = bisect_left(native, shot["end"]+1, lo=first)
-            n = stop-first
-            shot["proxy_samples"] = [first, stop]
-            faces = track_faces(islice(stream, n), face_detector, width, height,
-                                None if audio is None else audio[first*640:stop*640], speaker)
-            objects = []
-            if n:
-                if yolo is None:
-                    yolo = YOLO(str(MODELS / "yolo11n.pt"))
-                step = 4 if any(d["score"] >= ASD_THRESHOLD for d in faces) else 1
-                objects = track_objects(proxy_slice(proxy, first, n), yolo, width, height, step)
-            for detection in faces + objects:
+    audio = wavfile.read(folder/"vocals.wav",mmap=True)[1] if meta["audio"] else None
+    speaker = face_detector = yolo = None
+    with FrameReader(folder/"proxy.mp4",cache=8) as reader:
+        native = [meta["first"]+min(meta["frames"]-1,round(i*fps/25)) for i in range(reader.count)]
+        for i,shot in enumerate(meta["shots"]):
+            if journal and journal.restore(i,shot):
+                continue
+            first = bisect_left(native,shot["start"])
+            stop = bisect_left(native,shot["end"]+1,lo=first)
+            shot["proxy_samples"] = [first,stop]
+            faces,objects = [],[]
+            if stop>first:
+                if speaker is None:
+                    speaker = SpeakerModel()
+                    face_detector = YOLO(str(MODELS/"yolov8n-face.pt"))
+                    yolo = YOLO(str(MODELS/"yolo11n.pt"))
+                height,width = crop_active(reader.read(first),meta,shot).shape[:2]
+                faces = track_faces(proxy_slice(reader,first,stop-first,meta,shot),face_detector,width,height,
+                                    None if audio is None else audio[first*640:stop*640],speaker)
+                step = 4 if any(d["score"]>=ASD_THRESHOLD for d in faces) else 1
+                objects = track_objects(proxy_slice(reader,first,stop-first,meta,shot),yolo,width,height,step)
+            for detection in faces+objects:
                 detection["frame"] = native[first+detection["sample"]]
-            shot.update(faces=faces, objects=objects)
-            if number % 10 == 0 or number == len(meta["shots"]):
-                print(f"Analyzed {number}/{len(meta['shots'])} shots", flush=True)
-    finally:
-        stream.close()
+            shot.update(faces=faces,objects=objects)
+            if journal:
+                journal.save(i,shot)
+            if (i+1)%10==0 or i+1==len(meta["shots"]):
+                print(f"Analyzed {i+1}/{len(meta['shots'])} shots",flush=True)
+    repo = Path("third_party/LR-ASD/weight")
+    preferred = repo/"finetuning_TalkSet.model"
+    meta["asd_weights"] = str(preferred if preferred.is_file() else repo/"pretrain_AVA.model")
     return meta

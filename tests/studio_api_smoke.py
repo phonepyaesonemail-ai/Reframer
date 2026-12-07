@@ -85,7 +85,7 @@ def check_media(base, direct):
         suffix=stream.read()
     assert call(base,"/api/media/proxy",headers={"Range":"bytes=-19"},expected=206)[1]==suffix
     call(base,"/api/media/proxy",headers={"Range":f"bytes={size}-"},expected=416)
-    assert get(base,"/api/waveform")["hz"]==25 and get(base,"/api/waveform")["peaks"]
+    assert get(base,"/api/waveform")["hz"] in (20,25) and get(base,"/api/waveform")["peaks"]
 
 
 def main():
@@ -93,10 +93,10 @@ def main():
     path=work/"reframe_plan.json"
     master=read(path)
     with live(path) as base:
-        assert b"Reframer Apex Studio" in call(base,"/")[1]
+        assert b"Reframer Apex Cinema Studio" in call(base,"/")[1]
         project=get(base,"/api/project")
         assert project["plan"]["entries"]==master["entries"]
-        check_media(base,work/"edit_proxy.mp4")
+        check_media(base,Path(master.get("edit_proxy",work/"edit_proxy.mp4")))
         e=project["plan"]["entries"][0]
         assert call(base,f"/api/thumbs/{e['id']}")[1].startswith(b"\xff\xd8")
     with TemporaryDirectory(dir=work) as folder:

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from .analyze import proxy_slice
+from .video_io import FrameReader
 
 WEIGHTS = Path("third_party/models/yolo11n-pose.pt")
 
@@ -34,43 +35,51 @@ def landmarks(points, confidence):
             "facing":gaze, "face_visible":bool(eyes or valid[0])}
 
 
-def inspect_pose(tracks, tmp):
+def inspect_pose(tracks, tmp, journal=None):
     from ultralytics import YOLO
 
     if not WEIGHTS.is_file():
         raise FileNotFoundError(f"Missing YOLO11 Pose weights at {WEIGHTS}")
-    model = YOLO(str(WEIGHTS))
+    model = None
     fps = Fraction(tracks["fps"])
-    for shot in tracks["shots"]:
-        first, stop = shot["proxy_samples"]
-        for start in range(first, stop, 48):
-            indices = list(range(start, min(stop,start+48), 4))
-            with_frames = list(proxy_slice(tmp/"proxy.mp4",start,indices[-1]-start+1))[::4]
-            results = model.predict(with_frames, imgsz=480, half=True, device=0, verbose=False)
-            for index, result in zip(indices, results):
-                if result.keypoints is None or result.keypoints.conf is None:
-                    continue
-                frame = min(shot["end"],max(shot["start"],tracks["first"]+round(index*fps/25)))
-                detections = [
-                    d for kind in ("faces","objects") for d in shot[kind]
-                    if abs(d["sample"]-(index-first))<=2
-                    and (kind=="faces" or d.get("class_id")==0)
-                ]
-                for points, conf, box in zip(result.keypoints.xyn.cpu().numpy(),
-                                             result.keypoints.conf.cpu().numpy(),
-                                             result.boxes.xywhn.cpu().numpy()):
-                    signal = landmarks(points,conf)
-                    if signal is None:
+    with FrameReader(tmp/"proxy.mp4",cache=24) as reader:
+        for i,shot in enumerate(tracks["shots"]):
+            if journal and journal.restore(i,shot):
+                continue
+            if model is None:
+                model = YOLO(str(WEIGHTS))
+            first, stop = shot["proxy_samples"]
+            for start in range(first, stop, 48):
+                indices = list(range(start, min(stop,start+48), 4))
+                with_frames = list(proxy_slice(reader,start,indices[-1]-start+1,tracks,shot))[::4]
+                results = model.predict(with_frames, imgsz=480, half=True, device=0, verbose=False)
+                for index, result in zip(indices, results):
+                    if result.keypoints is None or result.keypoints.conf is None:
                         continue
-                    x,y,w,h = box
-                    signals = shot.setdefault("pose",[])
-                    signals.append({**signal,"frame":frame,"x":float(x),"y":float(y),
-                                    "w":float(w),"h":float(h)})
-                    for d in detections:
-                        head_distance = abs(d["x"]-signal["eye_x"])+abs(d["y"]-signal["eye_y"])
-                        person_distance = abs(d["x"]-x)+abs(d["y"]-y)
-                        is_person = "class_id" in d
-                        distance = person_distance if is_person else head_distance
-                        limit = max(.06,float(w)*.30) if is_person else max(.032,d["w"]*.65)
-                        if distance < limit and distance < d.get("pose_distance",1):
-                            d.update(signal,pose_distance=float(distance))
+                    frame = min(shot["end"],max(shot["start"],tracks["first"]+round(index*fps/25)))
+                    detections = [
+                        d for kind in ("faces","objects") for d in shot[kind]
+                        if abs(d["sample"]-(index-first))<=2
+                        and (kind=="faces" or d.get("class_id")==0)
+                    ]
+                    for points, conf, box in zip(result.keypoints.xyn.cpu().numpy(),
+                                                 result.keypoints.conf.cpu().numpy(),
+                                                 result.boxes.xywhn.cpu().numpy()):
+                        signal = landmarks(points,conf)
+                        if signal is None:
+                            continue
+                        x,y,w,h = box
+                        signals = shot.setdefault("pose",[])
+                        signals.append({**signal,"frame":frame,"x":float(x),"y":float(y),
+                                        "w":float(w),"h":float(h)})
+                        for d in detections:
+                            head_distance = abs(d["x"]-signal["eye_x"])+abs(d["y"]-signal["eye_y"])
+                            person_distance = abs(d["x"]-x)+abs(d["y"]-y)
+                            is_person = "class_id" in d
+                            distance = person_distance if is_person else head_distance
+                            limit = max(.06,float(w)*.30) if is_person else max(.032,d["w"]*.65)
+                            if distance < limit and distance < d.get("pose_distance",1):
+                                d.update(signal,pose_distance=float(distance))
+            if journal:
+                journal.save(i,shot)
+    return tracks

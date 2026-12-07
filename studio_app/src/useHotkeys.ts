@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { approve, flag, go, history, keyframe, navigate, preset, setLayout, split, toggleTracking, useStudio } from './store'
+import { applySplitSuggestion, approve, deleteShot, flag, go, history, keyframe, navigate, preset, reset, setLayout, split, toggleTracking, useStudio } from './store'
 
 export default function useHotkeys() {
   useEffect(()=>{
@@ -20,10 +20,11 @@ export default function useHotkeys() {
       }
       const handlers:Record<string,()=>void>={
         '1':()=>preset(.25),'2':()=>preset(.5),'3':()=>preset(.75),'4':()=>setLayout('split_stack',true),
-        '5':()=>setLayout('blur_fit',true),' ':approve,p:()=>{if(s.media?.proxy==='ready')useStudio.setState({playing:!s.playing})},
+        '5':()=>setLayout('blur_fit',true),' ':approve,p:()=>{if(s.entries.length&&s.media?.proxy==='ready')useStudio.setState({playing:!s.playing})},
         l:()=>useStudio.setState({loop:!s.loop}),',':()=>{useStudio.setState({playing:false});go(s.frame-1)},
         '.':()=>{useStudio.setState({playing:false});go(s.frame+1)},k:keyframe,s:split,
-        t:toggleTracking,f:flag,'?':()=>useStudio.setState({palette:'help'}),
+        t:toggleTracking,f:flag,delete:deleteShot,'?':()=>useStudio.setState({palette:'help'}),
+        n:()=>navigate(event.shiftKey?-1:1,true),a:approve,r:reset,'$':applySplitSuggestion,
         '[':()=>navigate(-1),']':()=>navigate(1),arrowup:()=>navigate(-1),arrowdown:()=>navigate(1),
       }
       if(handlers[key]){event.preventDefault();if(!event.repeat||[',','.','arrowup','arrowdown'].includes(key))handlers[key]()}

@@ -66,7 +66,7 @@ def verify_export(work, plan):
 
 def verify_api(work, master, tracks, run):
     with live(work/"reframe_plan.json") as base:
-        assert b"Reframer Apex Studio" in call(base,"/")[1]
+        assert b"Reframer Apex Cinema Studio" in call(base,"/")[1]
         check_media(base,work/"edit_proxy.mp4")
         project = get(base,"/api/project")
         assert project["plan"]==master

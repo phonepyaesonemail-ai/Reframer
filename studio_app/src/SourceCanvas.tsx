@@ -1,6 +1,6 @@
 import { useRef } from 'react'
 import type { PointerEvent, RefObject } from 'react'
-import { box, clamp, transforms } from './model'
+import { activeArea, box, clamp, transforms } from './model'
 import type { Entry, Plan, Pose, Rect, Track } from './model'
 import { current, editNode, go, placement, trackObject, useStudio } from './store'
 
@@ -30,10 +30,10 @@ export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:
                            points:Pose[],tracks:Track[],frame:number,selected:number) {
   const {ctx,w,h}=surface(canvas), viewport=fit(w,h,plan.width/plan.height)
   if(video.readyState>=2) ctx.drawImage(video,viewport.x,viewport.y,viewport.w,viewport.h)
-  const area=project({x:0,y:plan.active_y,w:plan.width,h:plan.active_h},viewport,plan)
+  const activeRect=activeArea(plan,e),area=project(activeRect,viewport,plan)
   ctx.setLineDash([4,4]);ctx.strokeStyle='#ffffff50';ctx.strokeRect(area.x,area.y,area.w,area.h);ctx.setLineDash([])
   if (!e || !points.length) return
-  const boxes=points.map(p=>project(box(plan,p,e.mode==='split_stack'?9/8:9/16),viewport,plan))
+  const boxes=points.map(p=>project(box(plan,p,e.mode==='split_stack'?9/8:9/16,e),viewport,plan))
   ctx.fillStyle='#080b12a0';ctx.beginPath();ctx.rect(viewport.x,viewport.y,viewport.w,viewport.h)
   if(boxes.length===1) {ctx.rect(boxes[0].x,boxes[0].y,boxes[0].w,boxes[0].h);ctx.fill('evenodd')}
   if(tracks.length) {
@@ -41,7 +41,8 @@ export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:
     tracks.forEach((d,i)=>{if(Math.abs(d.frame-frame)<=1) nearest.set((d as Track & {id?:number}).id??i,d)})
     ctx.font='10px monospace';ctx.strokeStyle='#10b981';ctx.fillStyle='#b1f8db'
     for(const d of nearest.values()) {
-      const r=project({x:(d.x-d.w/2)*plan.width,y:plan.active_y+(d.y-d.h/2)*plan.active_h,w:d.w*plan.width,h:d.h*plan.active_h},viewport,plan)
+      const r=project({x:activeRect.x+(d.x-d.w/2)*activeRect.w,y:activeRect.y+(d.y-d.h/2)*activeRect.h,
+        w:d.w*activeRect.w,h:d.h*activeRect.h},viewport,plan)
       ctx.strokeRect(r.x,r.y,r.w,r.h)
       ctx.fillText(`${d.cast_id??'Face'}  D${Math.round((d.depth_foreground_score??0)*100)} S${Math.round((d.sharpness_score??0)*100)}`,r.x,r.y-4)
     }
@@ -50,7 +51,7 @@ export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:
   if(active) {
     ctx.strokeStyle='#00d4ff45';ctx.setLineDash([3,5])
     for(const t of [.25,.5,.75]) {
-      ctx.beginPath();ctx.moveTo(viewport.x+t*viewport.w,area.y);ctx.lineTo(viewport.x+t*viewport.w,area.y+area.h);ctx.stroke()
+      ctx.beginPath();ctx.moveTo(area.x+t*area.w,area.y);ctx.lineTo(area.x+t*area.w,area.y+area.h);ctx.stroke()
     }
     ctx.setLineDash([])
   }
@@ -93,7 +94,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     if(!found || ev.button!==0)return
     const {s,p,f,x,y}=found,e=current(s)
     if(!e || s.working)return
-    const area=project({x:0,y:p.active_y,w:p.width,h:p.active_h},f,p)
+    const area=project(activeArea(p,e),f,p)
     if(s.trackMode) {
       if(x>=area.x&&x<=area.x+area.w&&y>=area.y&&y<=area.y+area.h) {
         void trackObject((x-area.x)/area.w,(y-area.y)/area.h)
@@ -119,7 +120,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
       }
     }
     const points=transforms(e,s.frame)
-    const boxes=points.map(point=>project(box(p,point,e.mode==='split_stack'?9/8:9/16),f,p))
+    const boxes=points.map(point=>project(box(p,point,e.mode==='split_stack'?9/8:9/16,e),f,p))
     const distances=boxes.map(b=>Math.hypot(x-(b.x+b.w/2),y-(b.y+b.h/2)))
     const preferred=boxes[s.boxIndex]
     const corner=(b:Rect)=>Math.min(...[b.x,b.x+b.w].flatMap(px=>[b.y,b.y+b.h].map(py=>Math.hypot(x-px,y-py))))
@@ -137,9 +138,10 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     let point:Pose
     if(d.resize)point={...d.point,zoom:clamp(d.point.zoom*d.distance/Math.max(1,Math.hypot(x-d.center.x,y-d.center.y)),1,1.4)}
     else {
-      const suggested=d.point.x+(x-d.start.x)/f.w
+      const area=project(activeArea(p,current(v.s)),f,p)
+      const suggested=d.point.x+(x-d.start.x)/area.w
       const snap=[.25,.5,.75].find(t=>Math.abs(t-suggested)<.013)
-      point={...d.point,x:snap??suggested,y:d.point.y+(y-d.start.y)/(f.h*p.active_h/p.height)}
+      point={...d.point,x:snap??suggested,y:d.point.y+(y-d.start.y)/area.h}
     }
     if(final && Math.hypot(x-d.start.x,y-d.start.y)<1) useStudio.setState({draft:undefined})
     else if(d.node!==undefined) {

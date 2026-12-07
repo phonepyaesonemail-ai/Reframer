@@ -1,94 +1,83 @@
-import re
-import subprocess
+"""TransNetV2 on the ingest tap and per-shot matte analysis."""
 from collections import Counter
-from fractions import Fraction
-from time import perf_counter
 
+import cv2
 import numpy as np
 import torch
 from transnetv2_pytorch import TransNetV2
-from .media import ff, streams, seconds
+
+from .ingest import TAP_W, TAP_H
 
 
-def detect(path, start, duration, tmp):
-    meta = streams(path)
-    video = next(s for s in meta if s["codec_type"] == "video")
-    fps = Fraction(video["avg_frame_rate"])
-    if fps != Fraction(video["r_frame_rate"]):
-        raise ValueError("Variable frame rate requires timestamp-based normalization.")
-    first = round(Fraction(str(start)) * fps)
-    frames = video.get("nb_frames", "")
-    total = int(frames) if frames.isdecimal() else round(Fraction(video["duration"]) * fps)
-    count = total - first
-    if duration is not None:
-        count = min(count, round(Fraction(str(duration)) * fps))
-    if first < 0 or count <= 0:
-        raise ValueError("Empty or invalid time range")
-    w, h = video["width"], video["height"]
-    decode_start = perf_counter()
-    decode_mode = "nvdec"
-    crops = Counter()
-    for offset in (.1, .5, .85):
-        when = first + int(count * offset)
-        seek = ["-ss", seconds(when, fps)]
-        opts = ["-an", "-frames:v", min(16, first+count-when)]
-        sw, sh = min(w, 480), round(h*min(w,480)/w/2)*2
-        result = ff([*seek, "-i", path, *opts, "-vf", f"scale={sw}:{sh},cropdetect=24:2:0",
-                     "-f", "null", "-"], stderr=subprocess.PIPE)
-        matches = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", result.stderr)
-        if matches:
-            cw, ch, _, y = map(int, matches[-1])
-            if cw >= sw*.94 and ch >= sh*.5 and abs(sh-ch-2*y) < sh*.04:
-                # Preserve the full frame when cropdetect only rounded at the proxy edges.
-                crops[(min(h, 2*round(ch*h/sh/2)), 2*round(y*h/sh/2))] += 1
-    consensus = crops.most_common(1)
-    ah, top = consensus[0][0] if consensus and consensus[0][1] >= 2 else (h, 0)
-    proxy = tmp / "shots.rgb"
-    seek = ["-loglevel", "error", "-ss", seconds(first, fps)]
-    output = ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", proxy]
-    sh = max(28, 2*round(14*h/ah))
-    y = min(sh-28, 2*round(top*sh/h/2))
-    try:
-        ff([*seek, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", path,
-            "-an", "-frames:v", count, "-vf",
-            f"scale_cuda=48:{sh}:format=nv12,hwdownload,format=nv12,crop=48:28:0:{y},scale=48:27",
-            *output], stderr=subprocess.PIPE)
-        if proxy.stat().st_size != count*27*48*3:
-            raise ValueError("NVDEC frame count differed from source")
-    except (subprocess.CalledProcessError, ValueError) as exc:
-        print(f"Shot detection is using CPU decode: {exc}", flush=True)
-        decode_mode = "cpu_fallback"
-        ff([*seek, "-i", path, "-an", "-frames:v", count,
-            "-vf", f"crop={w}:{ah}:0:{top},scale=48:27", *output])
-    decode_seconds = perf_counter()-decode_start
-    rgb = np.fromfile(proxy, dtype=np.uint8).reshape(-1, 27, 48, 3)
-    if len(rgb) != count:
-        raise RuntimeError(f"Decoded {len(rgb)} source frames, expected {count}")
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    cudnn_deterministic = torch.backends.cudnn.deterministic
-    cudnn_benchmark = torch.backends.cudnn.benchmark
+def scan_mattes(images, width, height):
+    # Inspect only nearly uniform dark border lines; a black frame is inconclusive.
+    candidates = []
+    for image in images:
+        gray = cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
+        if np.percentile(gray,80)<28:
+            continue
+        dark = gray<=22
+        rows,cols = dark.mean(axis=1)>=.98,dark.mean(axis=0)>=.98
+        top,bottom = int(np.argmin(rows)),int(np.argmin(rows[::-1]))
+        left,right = int(np.argmin(cols)),int(np.argmin(cols[::-1]))
+        if top+bottom>len(rows)*.46 or left+right>len(cols)*.48:
+            continue
+        if max(top,bottom)<=1:
+            top=bottom=0
+        if max(left,right)<=1:
+            left=right=0
+        candidates.append((left,top,right,bottom))
+    if not candidates:
+        return 0,0,width,height
+    left,top,right,bottom = np.quantile(candidates,.35,axis=0)
+    l,r,t,b = (2*round(k*n/d/2) for k,n,d in ((left,width,TAP_W),(right,width,TAP_W),
+                                               (top,height,TAP_H),(bottom,height,TAP_H)))
+    return l,t,width-l-r,height-t-b
+
+
+def detect(meta,folder):
+    count,width,height,first = (meta[k] for k in ("frames","width","height","first"))
+    rgb = np.memmap(folder/"frames.rgb",dtype=np.uint8,mode="r",shape=(count,TAP_H,TAP_W,3))
+    sample = np.linspace(0,count-1,min(80,count),dtype=int)
+    x,y,w,h = scan_mattes(rgb[sample],width,height)
+    l,t = round(x*TAP_W/width),round(y*TAP_H/height)
+    r,b = round((x+w)*TAP_W/width),round((y+h)*TAP_H/height)
+    thumb = np.stack([cv2.resize(frame[t:b,l:r],(48,27),interpolation=cv2.INTER_AREA) for frame in rgb])
+    flags = (torch.are_deterministic_algorithms_enabled(),torch.is_deterministic_algorithms_warn_only_enabled(),
+             torch.backends.cudnn.deterministic,torch.backends.cudnn.benchmark)
+    signals = []
     try:
         model = TransNetV2(device="cuda").eval()
         with torch.inference_mode():
-            scores, _ = model.predict_frames(torch.from_numpy(rgb).cuda(), quiet=True)
+            for start in range(0,count,24_000):
+                end = min(count,start+24_000)
+                a,b = max(0,start-64),min(count,end+64)
+                scores,_ = model.predict_frames(torch.from_numpy(thumb[a:b]).cuda(),quiet=True)
+                signals.append(scores.numpy()[start-a:end-a])
+        del model
     finally:
-        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
-        torch.backends.cudnn.deterministic = cudnn_deterministic
-        torch.backends.cudnn.benchmark = cudnn_benchmark
-    edges = np.flatnonzero(np.diff(np.r_[False, scores.numpy() > .5, False]))
-    cuts = {0, count}
-    for start_edge, stop_edge in edges.reshape(-1, 2):
-        if count < 2 or (start_edge == 0 and stop_edge == count):
-            continue
-        a, b = max(1, start_edge), min(count, stop_edge + 1)
-        # Pick the actual image discontinuity inside TransNetV2's transition window.
-        difference = np.abs(rgb[a:b].astype(np.int16) - rgb[a-1:b-1]).mean(axis=(1, 2, 3))
-        cuts.add(int(a + np.argmax(difference)))
-    cuts = sorted(cuts)
-    audio = next((s for s in meta if s["codec_type"]=="audio"),{})
-    return dict(version=3, source=str(path), fps=str(fps), width=w, height=h,
-                active_y=top, active_h=ah, crop_w=int(ah*9/16), first=first,
-                source_frames=total, shot_decode=decode_mode, shot_decode_seconds=round(decode_seconds,3),
-                frames=count, audio=bool(audio), audio_bitrate=int(audio.get("bit_rate") or 0),
-                shots=[dict(start=first+a,end=first+b-1) for a,b in zip(cuts,cuts[1:])])
+        torch.use_deterministic_algorithms(flags[0],warn_only=flags[1])
+        torch.backends.cudnn.deterministic,torch.backends.cudnn.benchmark = flags[2:]
+    edges = np.flatnonzero(np.diff(np.r_[False,np.concatenate(signals)>.5,False]))
+    cuts = {0,count}
+    for start,stop in edges.reshape(-1,2):
+        a,b = max(1,start),min(count,stop+1)
+        if a<b and not (start==0 and stop==count):
+            difference = np.abs(thumb[a:b].astype(np.int16)-thumb[a-1:b-1]).mean(axis=(1,2,3))
+            cuts.add(int(a+np.argmax(difference)))
+    spans = list(zip(sorted(cuts)[:-1],sorted(cuts)[1:]))
+    mattes = [scan_mattes(rgb[np.linspace(a,b-1,min(24,b-a),dtype=int)],width,height) for a,b in spans]
+    frequency = Counter()
+    for (a,b),rect in zip(spans,mattes):
+        frequency[rect] += b-a
+    default = frequency.most_common(1)[0][0]
+    shots = []
+    for i,((a,b),rect) in enumerate(zip(spans,mattes)):
+        row = dict(shot_id=i,scene_id=0,start=first+a,end=first+b-1,
+                   transition_in="none" if not i else "hard")
+        if any(abs(p-q)>.03*size for p,q,size in zip(rect,default,(width,height,width,height))):
+            row["active_rect"] = list(rect)
+        shots.append(row)
+    x,y,w,h = default
+    return {**meta,"active_x":x,"active_y":y,"active_w":w,"active_h":h,
+            "crop_w":int(h*9/16),"shots":shots}

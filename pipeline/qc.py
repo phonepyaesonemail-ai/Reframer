@@ -3,7 +3,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from .geometry import pose
+from .geometry import active_rect, pose
 from .planner import energy_profiles, occupancy, solve_entry, subject_path
 from .subjects import candidate_groups
 
@@ -45,7 +45,8 @@ def timeline_report(plan):
 
 def measure(entry, shot, plan, *, repair=False):
     fps = float(Fraction(plan["fps"]))
-    ratio = plan["active_h"]*9/16/plan["width"]
+    _,_,width,height = active_rect(plan,entry)
+    ratio = height*9/16/width
     frames = np.arange(entry["start"],entry["end"]+1)
     key = tuple(entry.get("selected_track") or ())
     group = [d for d in candidate_groups(shot).get(key,[]) if frames[0]<=d["frame"]<=frames[-1]]

@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { filters, styles, timecode, words } from './model'
 import type { Style } from './model'
 import {
-  approve, clearKeys, flag, go, history, keyframe, merge, navigate, preset, replan,
+  approve, clearKeys, deleteShot, flag, go, history, keyframe, merge, navigate, preset, replan,
   reset, setLayout, split, toggleTracking, useStudio,
 } from './store'
 
@@ -16,16 +16,17 @@ export default function CommandPalette() {
   const step=(delta:number)=>{state({playing:false});go(s.frame+delta)}
   const actions:Action[]=[
     {label:'Open Video',run:()=>state({projectPicker:true})},
-    {label:'Next flagged shot',run:()=>navigate(1,true)},
+    {label:'Next flagged shot',shortcut:'N',run:()=>navigate(1,true)},
+    {label:'Previous flagged shot',shortcut:'Shift+N',run:()=>navigate(-1,true)},
     {label:'Previous shot',shortcut:'[',run:()=>navigate(-1)},
     {label:'Next shot',shortcut:']',run:()=>navigate(1)},
-    {label:'Approve and advance',shortcut:'Space',run:approve},
+    {label:'Approve and advance',shortcut:'A / Space',run:approve},
     {label:'Flag or unflag shot',shortcut:'F',run:flag},
     {label:'AI Track Object',shortcut:'T',run:toggleTracking},
     {label:'Toggle motion path trail',run:()=>state({motionTrail:!s.motionTrail})},
     {label:'Toggle mobile safe zones',run:()=>state({safe:!s.safe})},
     {label:'Toggle tracked subjects',run:()=>state({overlay:!s.overlay})},
-    {label:'Play or pause',shortcut:'P',run:()=>state({playing:!s.playing})},
+    {label:'Play or pause',shortcut:'P',run:()=>{if(s.entries.length)state({playing:!s.playing})}},
     {label:'Toggle shot loop',shortcut:'L',run:()=>state({loop:!s.loop})},
     {label:'Back one frame',shortcut:',',run:()=>step(-1)},
     {label:'Forward one frame',shortcut:'.',run:()=>step(1)},
@@ -40,7 +41,8 @@ export default function CommandPalette() {
     {label:'Clear keyframes',run:clearKeys},
     {label:'Split at playhead',shortcut:'S',run:split},
     {label:'Merge with next shot',run:merge},
-    {label:'Reset shot to AI plan',run:reset},
+    {label:'Delete shot',shortcut:'Delete',run:deleteShot},
+    {label:'Reset shot to AI plan',shortcut:'R',run:reset},
     {label:'Undo',shortcut:'Ctrl+Z',run:()=>history(true)},
     {label:'Redo',shortcut:'Ctrl+Y',run:()=>history(false)},
     {label:'Show all shots',run:()=>state({scope:'all',filter:''})},

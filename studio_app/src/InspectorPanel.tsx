@@ -1,11 +1,19 @@
 import { Check, ChevronDown, Crosshair, DiamondPlus, Flag, Focus, RotateCcw, ScanLine, Scissors, Trash2 } from 'lucide-react'
 import { basicPose, interpolation, pose, timecode, transforms, words } from './model'
 import type { Interpolation, Pose } from './model'
-import { approve, clearKeys, current, flag, go, keyframe, merge, placement, preset, reset, setLayout, split, toggleTracking, updateEntry, useStudio } from './store'
+import { applySplitSuggestion, approve, canDeleteShot, canMerge, clearKeys, current, deleteShot, flag, go, keyframe, merge, placement, preset, reset, restoreTimeline, setLayout, split, toggleTracking, updateEntry, useStudio } from './store'
 
 export default function InspectorPanel() {
   const s=useStudio(),e=current(s),project=s.project
-  if(!e||!project)return <aside className="pane inspector"><div className="pane-heading"><Focus size={15}/> Inspector</div><div className="empty">Select a shot in the planned range.</div></aside>
+  if(!e||!project)return <aside className="pane inspector">
+    <div className="pane-heading"><Focus size={15}/> Inspector</div>
+    <div className="empty">
+      {project&&!s.entries.length?'The timeline is empty.':'Select a shot.'}
+      {project&&!s.entries.length&&project.baseline.length>0&&<p><button onClick={restoreTimeline}>
+        <RotateCcw size={14}/> Restore AI Timeline
+      </button></p>}
+    </div>
+  </aside>
   const isSplit=e.mode==='split_stack', i=isSplit?s.boxIndex:0, p=s.draft?.id===e.id?s.draft.point:transforms(e,s.frame)[i]??basicPose(e)
   const fields=[['x','Position X',0,1,.001],['y','Position Y',0,1,.001],['zoom','Zoom',1,1.4,.01]] as const
   const cast=e.direction?.cast_id??project.cast[e.id]
@@ -19,6 +27,9 @@ export default function InspectorPanel() {
           <button className={e.mode==='blur_fit'?'selected':''} onClick={()=>setLayout('blur_fit')}>Blur-Fit</button>
           <button className={isSplit?'selected':''} onClick={()=>setLayout('split_stack')}>Manual Split</button>
         </div>
+        {e.flag_reason==='WIDE_TWO_SHOT'&&e.suggested_split_stack&&<button className="wide" onClick={applySplitSuggestion}>
+          Apply Suggested Split <kbd>Shift+4</kbd>
+        </button>}
         {isSplit&&<div className="segments"><button className={i===0?'selected':''} onClick={()=>useStudio.setState({boxIndex:0})}>Top A</button>
           <button className={i===1?'selected':''} onClick={()=>useStudio.setState({boxIndex:1})}>Bottom B</button></div>}
       </div>
@@ -54,7 +65,10 @@ export default function InspectorPanel() {
         <button className={`wide ${e.manual_flag?'selected':''}`} aria-pressed={!!e.manual_flag}
           onClick={flag}><Flag size={14}/> {e.manual_flag?'Unflag':'Flag'} <kbd>F</kbd></button>
         <div className="action-grid"><button disabled={s.frame<=e.start} onClick={split}><Scissors size={14}/> Split at Playhead</button>
-          <button disabled={s.entries.at(-1)?.id===e.id} onClick={merge}>Merge with Next</button></div>
+          <button disabled={!canMerge(s)} onClick={merge}>Merge with Next</button></div>
+        <button className="wide delete-shot" disabled={!canDeleteShot(s)} onClick={deleteShot}>
+          <Trash2 size={14}/> Delete Shot <kbd>Del</kbd>
+        </button>
         <button className="wide" onClick={reset}><RotateCcw size={14}/> Reset to AI Plan</button>
       </div>
       <details className="inspector-section insight" open><summary><ScanLine size={14}/> AI Director <ChevronDown size={13}/></summary>

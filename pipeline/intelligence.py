@@ -2,74 +2,75 @@ from fractions import Fraction
 import gc
 from time import perf_counter
 
-import cv2
 import torch
 
 from .cast_memory import CastMemory
 from .depth_focus import DepthFocus, score_tracks
 from .saliency import saliency
 from .text_guard import TextGuard
+from .geometry import active_rect, crop_active
+from .video_io import FrameReader
 
 FRACTIONS = (.1,.3,.5,.7,.9)
 
 
-def sampled_frames(capture, shot, proxy_count):
+def sampled_frames(reader, shot, plan):
     first,stop = shot["proxy_samples"]
     frames = []
     last = None
     for fraction in FRACTIONS:
         sample = round(max(0,stop-first-1)*fraction)
-        index = min(proxy_count-1,first+sample)
+        index = min(reader.count-1,first+sample)
         if index != last:
-            capture.set(cv2.CAP_PROP_POS_FRAMES,index)
-            ok, image = capture.read()
-            if not ok:
-                raise RuntimeError(f"Unable to read proxy frame {index}")
+            image = crop_active(reader.read(index),plan,shot)
             last = index
         frames.append((sample,image))
     return frames
 
 
-def inspect(tracks, tmp, timings):
+def inspect(tracks, tmp, timings, checkpoint=None):
     stages = {"depth_focus": DepthFocus, "cast_reid": lambda: CastMemory(float(Fraction(tracks["fps"]))),
-              "text_guard": TextGuard}
+              "text_guard": TextGuard,"saliency":lambda:None}
     timings.update(saliency=0., visual_sample_decode=0.)
-    capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
-    try:
-        count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        if count <= 0:
-            raise RuntimeError("Unable to open proxy for visual analysis")
-        def sample(shot):
-            start = perf_counter()
-            frames = sampled_frames(capture,shot,count)
-            timings["visual_sample_decode"] += perf_counter()-start
-            return frames
-
-        # Keep short clips in RAM. Reuse the seekable proxy for feature films.
-        samples = [sample(shot) for shot in tracks["shots"]] if len(tracks["shots"])<=100 else None
-        def shot_samples():
-            for i,shot in enumerate(tracks["shots"]):
-                yield shot,samples[i] if samples is not None else sample(shot)
-
+    with FrameReader(tmp/"proxy.mp4",cache=48) as reader:
+        cache = {}
         for name,constructor in stages.items():
             start = perf_counter()
-            model = constructor()
-            for shot,frames in shot_samples():
+            journal = checkpoint.journal(name) if checkpoint else None
+            cast = name=="cast_reid"
+            model = None
+            state = None
+            for i,shot in enumerate(tracks["shots"]):
+                if journal and (row:=journal.restore(i,shot)):
+                    state = row.get("state")
+                    continue
+                if model is None:
+                    model = constructor()
+                    if cast and state is not None:
+                        model.restore(state)
+                if i in cache:
+                    frames = cache[i]
+                else:
+                    sample_start = perf_counter()
+                    frames = sampled_frames(reader,shot,tracks)
+                    timings["visual_sample_decode"] += perf_counter()-sample_start
+                    if len(tracks["shots"])<=100:
+                        cache[i] = frames
                 if name=="depth_focus":
                     score_tracks(shot,frames,model.maps([f for _,f in frames]))
-                elif name=="cast_reid":
+                elif cast:
                     model.update(shot,frames)
+                elif name=="text_guard":
+                    _,_,w,h = active_rect(tracks,shot)
+                    model.scan(shot,frames,h*9/16/w)
                 else:
-                    model.scan(shot,frames,tracks["crop_w"]/tracks["width"])
+                    saliency(shot,frames)
+                if journal:
+                    journal.save(i,shot,model.snapshot() if cast else None)
             del model
             gc.collect()
             torch.cuda.empty_cache()
             timings[name] = perf_counter()-start
-        for shot,frames in shot_samples():
-            start = perf_counter()
-            saliency(shot,frames)
-            timings["saliency"] += perf_counter()-start
-    finally:
-        capture.release()
     for name in (*stages,"saliency","visual_sample_decode"):
         timings[name] = round(timings[name],3)
+    return tracks

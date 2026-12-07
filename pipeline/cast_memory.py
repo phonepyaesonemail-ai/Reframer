@@ -26,6 +26,15 @@ class CastMemory:
         self.people = {}
         self.next_id = 1
 
+    def snapshot(self):
+        return {"next_id":self.next_id,"people":{label:[(frame,vector.tolist(),lead)
+                for frame,vector,lead in records] for label,records in self.people.items()}}
+
+    def restore(self,state):
+        self.next_id = state["next_id"]
+        self.people = {label:deque((frame,np.asarray(vector,dtype=np.float32),lead)
+                       for frame,vector,lead in records) for label,records in state["people"].items()}
+
     @torch.inference_mode()
     def update(self, shot, frames):
         groups = defaultdict(list)

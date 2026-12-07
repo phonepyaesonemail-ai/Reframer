@@ -4,14 +4,18 @@ from fractions import Fraction
 
 from .geometry import recover_detail
 from .media import streams
+from .timeline import frame_count
 
 
 def estimate(plan, quality="mezzanine", normalize_audio=False, sharpen_zoom=False):
     fps = float(Fraction(plan["fps"]))
-    duration = plan["frames"]/fps
+    frames = frame_count(plan)
+    duration = frames/fps
+    if not frames:
+        return {"bytes":0,"low_bytes":0,"high_bytes":0,"duration":0,"audio_bitrate":0}
     weights = {"blur_fit":0., "split_stack":0., "zoom":0., "pan":0., "detail":0.}
     for e in plan["entries"]:
-        share = (e["end"]-e["start"]+1)/plan["frames"]
+        share = (e["end"]-e["start"]+1)/frames
         if e["mode"] in ("blur_fit","split_stack"):
             weights[e["mode"]] += share
         points = e.get("keyframes",[])
@@ -29,7 +33,7 @@ def estimate(plan, quality="mezzanine", normalize_audio=False, sharpen_zoom=Fals
     bit_rate *= (fps/30)**.75*complexity
     audio = 0
     if plan.get("audio"):
-        audio = 192_000 if normalize_audio else plan.get("audio_bitrate",0)
+        audio = 192_000 if normalize_audio or frames!=plan["frames"] else plan.get("audio_bitrate",0)
         if not audio:
             audio = next((int(s.get("bit_rate") or 0) for s in streams(plan["source"])
                           if s["codec_type"]=="audio"),0) or 192_000

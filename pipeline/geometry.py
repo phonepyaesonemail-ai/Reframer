@@ -34,8 +34,25 @@ def box_rect(width,height,aspect,x,y,zoom=1.):
     return left,top,cw,ch
 
 
+def active_rect(plan,entry):
+    return entry.get("active_rect") or (plan.get("active_x",0),plan["active_y"],
+                                        plan.get("active_w") or plan["width"],plan["active_h"])
+
+
+def scaled_rect(plan,entry,width,height):
+    x,y,w,h = active_rect(plan,entry)
+    sx,sy = width/plan["width"],height/plan["height"]
+    left,top = round(x*sx),round(y*sy)
+    return left,top,round((x+w)*sx)-left,round((y+h)*sy)-top
+
+
+def crop_active(image,plan,entry):
+    x,y,w,h = scaled_rect(plan,entry,image.shape[1],image.shape[0])
+    return image[y:y+h,x:x+w]
+
+
 def framing_boxes(plan,entry,frame):
-    w,h = plan["width"],plan["active_h"]
+    _,_,w,h = active_rect(plan,entry)
     mode = entry["mode"]
     if mode=="blur_fit":
         return []
@@ -68,8 +85,7 @@ def recover_detail(plan,entry):
 
 def compose(image,plan,entry,frame,size=(1080,1920),*,sharpen=False):
     width,height = size
-    top = plan["active_y"]
-    active = image[top:top+plan["active_h"],:plan["width"]]
+    active = crop_active(image,plan,entry)
     if entry["mode"]=="blur_fit":
         w,h = active.shape[1],active.shape[0]
         x,y,cw,ch = box_rect(w,h,9/16,.5,.5)

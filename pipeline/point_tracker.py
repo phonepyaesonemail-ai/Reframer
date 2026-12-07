@@ -2,50 +2,75 @@
 import gc
 from contextlib import contextmanager
 from fractions import Fraction
+import importlib
+import os
 from statistics import median
 from threading import Lock
+from typing import Protocol
 
 import cv2
 import numpy as np
 import torch
 
 from .planner import dense_frames, solve_path, write_path
+from .geometry import active_rect, scaled_rect
 from .subjects import choose
+from .video_io import FrameReader
 
 GPU_LOCK = Lock()
+INTERACTIVE_SIZE = (224,160)
+
+
+class TrackerBackend(Protocol):
+    def predict(self,images,seed,x,y,grid_width,grid_height): ...
+
+    def close(self): ...
+
+
+class CoTrackerBackend:
+    def __init__(self,interactive=False):
+        torch.hub.set_dir("third_party/models/torch-cache/hub")
+        self.model = torch.hub.load("facebookresearch/co-tracker","cotracker3_online",
+                                    trust_repo=True,skip_validation=True).cuda().eval()
+        if interactive:
+            self.model.interp_shape = INTERACTIVE_SIZE[::-1]
+            self.model.model.model_resolution = self.model.interp_shape
+
+    def predict(self,images,seed,x,y,grid_width,grid_height):
+        return follow(self.model,images,seed,x,y,grid_width,grid_height)
+
+    def close(self):
+        del self.model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def create_backend(*,interactive=False) -> TrackerBackend:
+    configured = os.environ.get("REFRAMER_TRACKER_BACKEND")
+    if configured:
+        module,name = configured.split(":",1)
+        return getattr(importlib.import_module(module),name)(interactive=interactive)
+    return CoTrackerBackend(interactive)
 
 
 @contextmanager
 def tracker():
     with GPU_LOCK:
-        torch.hub.set_dir("third_party/models/torch-cache/hub")
-        model = torch.hub.load("facebookresearch/co-tracker", "cotracker3_online",
-                               trust_repo=True, skip_validation=True).cuda().eval()
+        backend = create_backend()
         try:
-            yield model
+            yield backend
         finally:
-            del model
-            gc.collect()
-            torch.cuda.empty_cache()
+            backend.close()
 
 
-def decode(capture, indices, active=None):
-    capture.set(cv2.CAP_PROP_POS_FRAMES,int(indices[0]))
+def decode(reader,indices,active=None,*,size=(448,256),origin=0):
     result = []
-    current = int(indices[0])
     for frame in indices:
-        while current < frame:
-            if not capture.grab():
-                raise RuntimeError(f"Cannot seek to tracking frame {frame}")
-            current += 1
-        ok, image = capture.read()
-        if not ok:
-            raise RuntimeError(f"Cannot decode tracking frame {frame}")
-        current += 1
+        image = reader.read(int(frame)-origin)
         if active is not None:
-            y,h = active
-            image = image[y:y+h]
-        result.append(cv2.resize(image,(448,256),interpolation=cv2.INTER_AREA)[:,:,::-1])
+            x,y,w,h = active
+            image = image[y:y+h,x:x+w]
+        result.append(cv2.resize(image,size,interpolation=cv2.INTER_AREA)[:,:,::-1])
     return np.stack(result)
 
 
@@ -92,30 +117,24 @@ def follow(model, images, seed, x, y, grid_width, grid_height):
 
 
 def track_point_in_shot(video_path, shot_start, shot_end, seed_t_norm, seed_x_norm, seed_y_norm,
-                        *, geometry=None, style="cinema_balanced"):
-    capture = cv2.VideoCapture(str(video_path))
-    try:
-        fps = capture.get(cv2.CAP_PROP_FPS)
+                        *, geometry=None, style="cinema_balanced", backend=None, reader=None,
+                        origin=0, entry=None):
+    from contextlib import nullcontext
+
+    interactive = backend is not None
+    with (nullcontext(reader) if reader else FrameReader(video_path)) as reader:
+        fps = float(reader.fps)
         if not fps or shot_end<shot_start:
             raise ValueError("Invalid source or shot frame range")
         seed_frame = shot_start+round((shot_end-shot_start)*seed_t_norm)
-        step = max(1, round(fps/12))
+        step = max(1,round(fps/(8 if interactive else 12)))
         indices = np.unique(np.r_[np.arange(shot_start,shot_end+1,step),seed_frame,shot_end])
-        active = None
-        if geometry:
-            source_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            scale = source_height/geometry["height"]
-            top = round(geometry["active_y"]*scale)
-            active = (top,round((geometry["active_y"]+geometry["active_h"])*scale)-top)
-        ratio = (geometry["active_h"]/geometry["width"] if geometry else
-                 capture.get(cv2.CAP_PROP_FRAME_HEIGHT)/capture.get(cv2.CAP_PROP_FRAME_WIDTH))*9/16
-        images = decode(capture,indices,active)
-    finally:
-        capture.release()
-    with tracker() as model:
-        points, _ = follow(model,images,int(np.searchsorted(indices,seed_frame)),
-                           seed_x_norm,seed_y_norm,.012,.017)
-        del model
+        bounds = scaled_rect(geometry,entry or {},reader.width,reader.height) if geometry else None
+        ratio = (bounds[3]/bounds[2] if bounds else reader.height/reader.width)*9/16
+        images = decode(reader,indices,bounds,size=INTERACTIVE_SIZE if interactive else (448,256),origin=origin)
+    with (nullcontext(backend) if backend else tracker()) as selected:
+        points,_ = selected.predict(images,int(np.searchsorted(indices,seed_frame)),
+                                    seed_x_norm,seed_y_norm,.012,.017)
     frames = np.unique(np.r_[dense_frames(shot_start,shot_end,fps),seed_frame])
     target = np.column_stack([np.interp(frames,indices,points[:,i]) for i in range(2)])
     path, _ = solve_path(frames,target,np.full(len(frames),.025),np.full(len(frames),.025),
@@ -125,10 +144,14 @@ def track_point_in_shot(video_path, shot_start, shot_end, seed_t_norm, seed_x_no
     return entry["keyframes"]
 
 
-def track_action(tracks,tmp):
+def track_action(tracks,tmp,journal=None):
     fps = Fraction(tracks["fps"])
     candidates = []
-    for shot in tracks["shots"]:
+    resumed = 0
+    for i,shot in enumerate(tracks["shots"]):
+        if journal and journal.restore(i,shot):
+            resumed += 1
+            continue
         key, group = choose(shot)
         first, stop = shot["proxy_samples"]
         if not group:
@@ -151,18 +174,18 @@ def track_action(tracks,tmp):
         if stop-first>=6 and (motion>.055 or key[0]!="faces" or intermittent or
                               any(d.get("face_visible") is False for d in group)):
             seed = max(group,key=lambda d:d["confidence"]*(.4+d.get("focus_weight",.4)))
-            candidates.append((shot,key,group,seed))
-    capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
-    try:
-        with tracker() as model:
-            for shot,key,group,seed in candidates:
+            candidates.append((i,shot,key,group,seed))
+    if candidates:
+        with FrameReader(tmp/"proxy.mp4",cache=16) as reader, tracker() as backend:
+            for i,shot,key,group,seed in candidates:
                 first,stop = shot["proxy_samples"]
                 seed_index = min(stop-1,first+seed["sample"])
                 indices = np.unique(np.r_[np.arange(first,stop,2),seed_index,stop-1])
-                images = decode(capture,indices)
-                center, visibility = follow(model,images,int(np.searchsorted(indices,seed_index)),
-                                            seed["x"],seed["y"],min(.055,seed["w"]*.30),
-                                            min(.08,seed["h"]*.30))
+                bounds = scaled_rect(tracks,shot,reader.width,reader.height)
+                images = decode(reader,indices,bounds)
+                center,visibility = backend.predict(images,int(np.searchsorted(indices,seed_index)),
+                                                    seed["x"],seed["y"],min(.055,seed["w"]*.30),
+                                                    min(.08,seed["h"]*.30))
                 width,height = (median(d[k] for d in group) for k in ("w","h"))
                 shot["point_track"] = {"subject":list(key),"samples":[
                     dict(frame=min(shot["end"],max(shot["start"],tracks["first"]+round(i*fps/25))),
@@ -173,7 +196,8 @@ def track_action(tracks,tmp):
                     shot["foreground_subject"] = [
                         {**d,"sample":int(i-first),"id":0,"confidence":confidence}
                         for i,d in zip(indices,shot["point_track"]["samples"]) if d["visibility"]>=.33]
-            del model
-    finally:
-        capture.release()
-    tracks["point_tracking"] = {"shots":len(candidates),"model":"CoTracker3 online"}
+                if journal:
+                    journal.save(i,shot)
+    tracks["point_tracking"] = {"shots":len(candidates)+resumed,
+                                "model":os.environ.get("REFRAMER_TRACKER_BACKEND","CoTracker3 online")}
+    return tracks

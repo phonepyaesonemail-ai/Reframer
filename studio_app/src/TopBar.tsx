@@ -22,7 +22,7 @@ export default function TopBar() {
   },[projectPicker])
   return <>
     <header className="topbar">
-      <div className="brand-icon"><span/><span/><span/></div><strong>Reframer <span>Apex Studio</span></strong>
+      <div className="brand-icon"><span/><span/><span/></div><strong>Reframer <span>Apex Cinema Studio</span></strong>
       <span className="divider"/>
       <button onClick={()=>useStudio.setState({projectPicker:!projectPicker})} title="Open Video" aria-expanded={projectPicker}>
         <FolderOpen size={15}/> <span>Open Video</span></button>

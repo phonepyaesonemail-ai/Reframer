@@ -7,6 +7,7 @@ from scipy import sparse
 from scipy.optimize import linprog
 
 from .subjects import candidate_groups, choose, rank
+from .geometry import active_rect
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,10 @@ def camera_path(target, bounds, fps, velocity=.38, weights=(1.,4.,28.,85.)):
     n = len(target)
     if n == 1:
         return np.clip(target, bounds[:,0], bounds[:,1])
+    if np.ptp(target)<1e-8:
+        low,high = np.max(bounds[:,0]),np.min(bounds[:,1])
+        if low<=target[0]<=high:
+            return target.copy()
     matrices = [sparse.eye(n, format="csr")]
     for _ in range(min(3,n-1)):
         prior = matrices[-1]
@@ -247,8 +252,9 @@ def solve_entry(entry, shot, group, ratio, fps, style, correction=None, *, frame
 def plan(tracks, style="cinema_balanced"):
     entries = []
     fps = float(Fraction(tracks["fps"]))
-    ratio = tracks["active_h"]*9/16/tracks["width"]
     for sid,shot in enumerate(tracks["shots"]):
+        _,_,width,height = active_rect(tracks,shot)
+        ratio = height*9/16/width
         first,last = shot["start"],shot["end"]
         decision = shot.get("direction") or {}
         selected,group = choose(shot)
@@ -272,9 +278,14 @@ def plan(tracks, style="cinema_balanced"):
                          real_cut=start==first,approved=False,needs_review=False,flag_reason=None,
                          direction=decision,selected_track=list(key) if key else None,
                          gaze_direction=gaze,has_wide_text=bool(shot.get("has_wide_text")))
+            if "active_rect" in shot:
+                entry["active_rect"] = shot["active_rect"]
+            for field in ("scene_id","transcript","audio_speakers"):
+                if shot.get(field):
+                    entry[field] = shot[field]
             if layout=="crop":
                 solve_entry(entry,shot,chosen,ratio,fps,style)
             entries.append(entry)
     return {**{key:value for key,value in tracks.items() if key!="shots"},
-            "version":5,"style":style,
+            "version":tracks.get("version",6),"style":style,
             "hard_cuts":[shot["start"] for shot in tracks["shots"]],"entries":entries}
