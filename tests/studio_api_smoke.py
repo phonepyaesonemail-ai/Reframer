@@ -93,7 +93,7 @@ def main():
     path=work/"reframe_plan.json"
     master=read(path)
     with live(path) as base:
-        assert b"Reframer Pro Studio" in call(base,"/")[1]
+        assert b"Reframer Apex Studio" in call(base,"/")[1]
         project=get(base,"/api/project")
         assert project["plan"]["entries"]==master["entries"]
         check_media(base,work/"edit_proxy.mp4")
@@ -140,7 +140,7 @@ def main():
                 assert state["state"]!="failed",state
                 return state if state["state"]=="complete" else None
             exported=until(result,80)
-            output=test/"vertical_v3.mp4"
+            output=test/f"vertical_v{plan['version']}.mp4"
             assert exported["percent"]==100 and output.is_file()
             video,audio=streams(output)
             assert video["nb_frames"]=="90" and video["pix_fmt"]=="yuv420p" and audio["codec_name"]=="aac"

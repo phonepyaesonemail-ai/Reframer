@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Literal
@@ -16,6 +17,9 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .intelligence import sampled_frames
+from .geometry import compose
+from .planner import solve_entry
+from .qc import CRITIQUE_FLAGS, measure
 from .subjects import candidate_groups, choose, rank
 
 MODEL_NAME = "Qwen3-VL-8B-Instruct"
@@ -34,6 +38,15 @@ class Direction(BaseModel):
     layout: Literal["crop", "blur_fit"]
     confidence: float = Field(ge=0, le=1)
     reason: str = Field(min_length=1, max_length=200)
+
+
+class Critique(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    verdict: Literal["pass","fix"]
+    target_x: float | None = Field(default=None,ge=0,le=1)
+    zoom: float | None = Field(default=None,ge=1,le=1.4)
+    follow_mode: Literal["static","follow"] | None = None
+    layout: Literal["crop","blur_fit"] | None = None
 
 
 def request(base, path, payload=None, timeout=120):
@@ -223,3 +236,85 @@ def direct(tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
         capture.release()
     if count and not tracks["director_summary"]["classified"]:
         raise RuntimeError("The VLM did not return any valid shot directions")
+
+
+def critique_sheet(capture, plan, entry):
+    fps = Fraction(plan["fps"])
+    rows = []
+    for fraction in (.12,.5,.88):
+        frame = entry["start"]+round((entry["end"]-entry["start"])*fraction)
+        capture.set(cv2.CAP_PROP_POS_FRAMES,round((frame-plan["first"])*25/fps))
+        ok,image = capture.read()
+        if not ok:
+            raise RuntimeError(f"Cannot decode critique frame {frame}")
+        h,w = image.shape[:2]
+        preview = compose(image,{**plan,"active_h":h,"active_y":0,"width":w},entry,frame,(126,224))
+        source = cv2.resize(image,(318,round(318*h/w)),interpolation=cv2.INTER_AREA)
+        row = np.full((224,452,3),22,np.uint8)
+        y = (224-source.shape[0])//2
+        row[y:y+source.shape[0],:318] = source
+        row[:,326:] = preview
+        rows.append(row)
+    return cv2.imencode(".jpg",np.vstack(rows),[cv2.IMWRITE_JPEG_QUALITY,87])[1].tobytes()
+
+
+def critique(plan,tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME):
+    candidates = [e for e in plan["entries"] if CRITIQUE_FLAGS.intersection(e.get("qc_flags",[]))]
+    summary = dict(requested=len(candidates),passed=0,applied=0,rejected=0,errors=0)
+    if not candidates:
+        return summary
+    fps = float(Fraction(plan["fps"]))
+    ratio = plan["active_h"]*9/16/plan["width"]
+    capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
+    try:
+        with inference_backend(log_path,endpoint,model_name) as complete:
+            for entry in candidates:
+                try:
+                    jpeg = critique_sheet(capture,plan,entry)
+                    flags = ", ".join(entry["qc_flags"])
+                    prompt = ("Three moments from one shot. In each row, the source is left and proposed "
+                              "vertical program is right. Inspect the proposed 9:16 crop. Is the main "
+                              "subject clearly framed without excessive negative space or clipped faces? "
+                              "Return strict JSON with verdict pass or fix, corrected normalized source "
+                              "target_x, zoom, follow_mode (static or follow), or layout blur_fit if the "
+                              f"subject cannot fit. Current QC: {flags}.")
+                    response = complete([{"role":"user","content":[
+                        {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+
+                                                         base64.b64encode(jpeg).decode()}},
+                        {"type":"text","text":prompt}]}],Critique.model_json_schema())
+                    fix = Critique.model_validate_json(response["choices"][0]["message"]["content"])
+                    if fix.verdict=="pass":
+                        summary["passed"] += 1
+                        continue
+                    if not fix.model_dump(exclude_none=True,exclude={"verdict"}):
+                        summary["rejected"] += 1
+                        continue
+                    shot = tracks["shots"][entry["shot_id"]]
+                    group = [d for d in candidate_groups(shot).get(tuple(entry["selected_track"] or ()),[])
+                             if entry["start"]<=d["frame"]<=entry["end"]]
+                    candidate = {**entry,"mode":fix.layout or "crop"}
+                    if candidate["mode"]=="crop":
+                        solve_entry(candidate,shot,group,ratio,fps,plan["style"],fix.model_dump())
+                    else:
+                        candidate.pop("keyframes",None)
+                        candidate["interpolation"] = "static"
+                    measure(candidate,shot,plan)
+                    before = CRITIQUE_FLAGS.intersection(entry["qc_flags"])
+                    after = CRITIQUE_FLAGS.intersection(candidate["qc_flags"])
+                    improved = after < before or (
+                        candidate["mode"]=="crop" and after<=before and
+                        candidate.get("subject_coverage_ratio",0)>=entry.get("subject_coverage_ratio",0) and
+                        candidate.get("empty_space_ratio",1)<entry.get("empty_space_ratio",1)-.02)
+                    if improved:
+                        entry.update(candidate,vlm_critique=fix.model_dump(exclude_none=True))
+                        if "keyframes" not in candidate:
+                            entry.pop("keyframes",None)
+                        summary["applied"] += 1
+                    else:
+                        summary["rejected"] += 1
+                except (URLError,TimeoutError,ValidationError,ValueError,KeyError,IndexError,RuntimeError) as exc:
+                    entry["critique_error"] = str(exc)
+                    summary["errors"] += 1
+    finally:
+        capture.release()
+    return summary

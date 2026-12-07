@@ -14,5 +14,6 @@ transformers==4.51.3
 accelerate==1.6.0
 safetensors==0.5.3
 rapidocr-onnxruntime==1.4.4
+einops==0.8.2
 pywebview==5.4
 # Install facenet-pytorch==2.6.0 with --no-deps to retain the CUDA stack.

@@ -1,20 +1,23 @@
 import { create } from 'zustand'
-import { api, at, basicPose, clamp, clampPose, interpolation, normalTime, pose, transforms } from './model'
-import type { Entry, Layout, Media, Pose, Project } from './model'
+import { activateProject, api, at, basicPose, clamp, clampPose, interpolation, normalTime, pose, transforms } from './model'
+import type { Entry, Keyframe, Layout, Media, Plan, Pose, Project, Style } from './model'
 
-type Draft = { id: number; index: number; point: Pose }
+type Draft = { id: number; index: number; point: Pose; node?: number }
 type History = { past: Entry[][]; future: Entry[][] }
 type State = {
   project?: Project; media?: Media; entries: Entry[]; selected?: number; frame: number
   seek?: { frame: number; nonce: number }; playing: boolean; loop: boolean; boxIndex: number
   speed: number; volume: number; muted: boolean; overlay: boolean; safe: boolean
   scope: 'flagged' | 'all'; filter: string; saving: 'Saved' | 'Saving…' | 'Save failed'; error?: string
-  draft?: Draft; history: History
+  draft?: Draft; history: History; motionTrail: boolean; trackMode: boolean; working?: string
+  palette?: 'commands' | 'help'; exportOpen: boolean; sharpenZoom: boolean; exportPreset: 'mezzanine'|'high'|'lossless'
+  projectPicker: boolean; committed: string
 }
 export const useStudio = create<State>(() => ({
   entries: [], frame: 0, playing: false, loop: false, boxIndex: 0, speed: 1, volume: .75,
   muted: false, overlay: false, safe: false, scope: 'flagged', filter: '', saving: 'Saved',
-  history: { past: [], future: [] },
+  history: { past: [], future: [] }, motionTrail:false, trackMode:false, exportOpen:false,
+  sharpenZoom:false, exportPreset:'mezzanine', projectPicker:false, committed:'',
 }))
 const get = useStudio.getState, set = useStudio.setState
 let version = '', dirty = false, timer: ReturnType<typeof setTimeout> | undefined
@@ -22,27 +25,35 @@ let inflight: Promise<void> | undefined
 let nonce = 0
 
 export const current = (s: State) => s.entries.find(e => e.id === s.selected)
-export const visible = (s: State) => s.entries.filter(e =>
-  (s.scope === 'all' || e.needs_review || s.filter === 'MANUAL' && e.source === 'manual_ui') &&
-  (!s.filter || (s.filter === 'MANUAL' ? e.source === 'manual_ui' :
-    s.filter === 'BLUR' ? e.mode === 'blur_fit' : e.qc_flags?.includes(s.filter) || e.flag_reason === s.filter)))
+export const matches = (e:Entry, scope:State['scope'], filter:string) => filter ?
+  e.qc_flags?.includes(filter) || e.flag_reason===filter :
+  scope==='all' || e.needs_review
+export const visible = (s: State) => s.entries.filter(e=>matches(e,s.scope,s.filter))
 
-export async function load() {
+export async function load(id?:string) {
+  if(get().working)return
+  set({working:'Opening project…'})
   try {
-    const project = await api<Project>('/api/project')
+    await flush()
+    const project = await api<Project>('/api/project','GET',undefined,id??'')
+    activateProject(project.id)
     version = project.revision
     const entries = project.plan.entries
     const e = entries.find(e => e.needs_review) ?? entries[0]
     set({ project, media:project.media, entries, frame:e?.start ?? 0, selected:e?.id,
-      seek:{frame:e?.start ?? 0,nonce:++nonce} })
+      seek:{frame:e?.start ?? 0,nonce:++nonce}, committed:version,
+      trackMode:false, playing:false, filter:'', draft:undefined, error:undefined,
+      history:{past:[],future:[]} })
   } catch (error) { set({ error:String(error) }) }
+  finally { set({working:undefined}) }
 }
 async function drain() {
   while (dirty) {
     dirty=false
     try {
-      const result=await api<{revision:string}>('/api/plan','PUT',{revision:version,entries:get().entries})
+      const result=await api<{revision:string;entries:Entry[]}>('/api/plan','PUT',{revision:version,entries:get().entries})
       version=result.revision
+      if(!dirty)set({entries:result.entries,committed:version})
     } catch (error) {
       dirty=true
       set({saving:'Save failed',error:String(error)})
@@ -71,11 +82,19 @@ function replace(entries: Entry[], immediate=true) {
 }
 function update(fn: (e:Entry) => Entry, immediate=true) {
   const s=get(), selected=current(s)
-  if (!selected) return
+  if (!selected || s.working) return
   const changed=fn(selected)
   if (changed!==selected) replace(s.entries.map(e=>e.id===selected.id?changed:e),immediate)
 }
-const manual = (e:Entry): Entry => ({...e,source:'manual_ui',approved:false})
+function tag(e:Entry):Entry {
+  const flags=(e.qc_flags??[]).filter(f=>!['BLUR_FIT','SPLIT_STACK','MANUAL_FLAG'].includes(f))
+  if(e.mode==='blur_fit')flags.push('BLUR_FIT')
+  if(e.mode==='split_stack')flags.push('SPLIT_STACK')
+  if(e.manual_flag)flags.push('MANUAL_FLAG')
+  const needs_review=!!(e.manual_flag||(!e.approved&&flags.length))
+  return {...e,qc_flags:flags,needs_review,flag_reason:needs_review?flags[0]:null}
+}
+const manual = (e:Entry): Entry => tag({...e,source:'manual_ui',approved:false,qc_flags:[]})
 export function go(frame: number) {
   const {project,entries}=get()
   if (!project) return
@@ -93,11 +112,12 @@ export function navigate(delta: number, flagged = false) {
   if (next) go(next.start)
 }
 export function approve() {
-  update(e=>({...e,approved:true,needs_review:false,flag_reason:null}))
+  update(e=>tag({...e,approved:true}))
   navigate(1,true)
 }
 export function history(undo: boolean) {
   const s=get(), {past,future}=s.history
+  if(s.working)return
   const entries=undo?past.at(-1):future[0]
   if (!entries) return
   set({entries,selected:at(entries,s.frame)?.id,draft:undefined,
@@ -172,3 +192,43 @@ export function reset() {
   if (pieces.length) replace(s.entries.flatMap(row=>row.id===e.id?pieces:[row]))
 }
 export const clearKeys=()=>{const s=get(); update(e=>manual({...e,...(e.keyframes?.length?pose(e,s.frame):basicPose(e)),keyframes:[],interpolation:'static'}))}
+export const flag = () => update(e=>tag({...e,manual_flag:!e.manual_flag}))
+export function toggleTracking() {
+  const s=get()
+  if(current(s)&&!s.working)set({trackMode:!s.trackMode,playing:false})
+}
+export function editNode(t:number,p:Pose) {
+  const plan=get().project?.plan
+  if(!plan)return
+  const position=clampPose(plan,p,false)
+  update(e=>manual({...e,keyframes:e.keyframes?.map(k=>k.t_norm===t?{...k,...position}:k)}))
+}
+export async function trackObject(x:number,y:number) {
+  const s=get(),e=current(s)
+  if(!e||s.working)return
+  set({working:'Tracking object…',trackMode:false,playing:false,error:undefined})
+  try {
+    await flush()
+    const result=await api<{revision:string;entry:Entry;keyframes:Keyframe[]}>('/api/shot/track-object','POST',
+      {id:e.id,revision:version,seed_t_norm:normalTime(e,s.frame),seed_x_norm:x,seed_y_norm:y})
+    version=result.revision
+    const before=get()
+    set({entries:before.entries.map(row=>row.id===e.id?result.entry:row),committed:version,motionTrail:true,
+      history:{past:[...before.history.past.slice(-99),before.entries],future:[]}})
+  } catch(error){set({error:String(error)})}
+  finally{set({working:undefined})}
+}
+export async function replan(style:Style) {
+  const s=get()
+  if(!s.project||s.working)return
+  set({working:'Updating camera paths…',playing:false,error:undefined})
+  try {
+    await flush()
+    const result=await api<{revision:string;plan:Plan;baseline:Entry[]}>('/api/replan','POST',{revision:version,style})
+    version=result.revision
+    set({committed:version,entries:result.plan.entries,selected:at(result.plan.entries,get().frame)?.id,
+      project:{...s.project,revision:version,plan:result.plan,baseline:result.baseline},
+      history:{past:[],future:[]}})
+  } catch(error){set({error:String(error)})}
+  finally{set({working:undefined})}
+}

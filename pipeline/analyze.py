@@ -1,3 +1,4 @@
+import gc
 import sys
 import subprocess
 from bisect import bisect_left
@@ -158,15 +159,29 @@ def separate_vocals(mix_path, vocals_path):
     from torchaudio.functional import resample
 
     model = get_model("955717e8", repo=MODELS / "demucs").eval().cuda()
-    rate, mix = wavfile.read(mix_path)
-    wave = torch.from_numpy(mix.T.copy()).cuda().float().div_(32768)
-    ref = wave.mean(dim=0)
-    mean, scale = ref.mean(), ref.std().clamp_min(1e-6)
-    with torch.autocast("cuda", dtype=torch.float16):
-        stems = apply_model(model, ((wave-mean)/scale)[None], shifts=0, split=True,
-                            overlap=.12, device="cuda")
-    vocals = stems[0, model.sources.index("vocals")].float().mean(dim=0)*scale + mean
-    mono = resample(vocals, rate, 16000).clamp(-1, 1).mul(32767).short().cpu().numpy()
+    rate, mix = wavfile.read(mix_path,mmap=True)
+    block = len(mix) if len(mix)<=180*rate else 90*rate
+    mono = np.empty((len(mix)*16000+rate-1)//rate,dtype=np.int16)
+    last = 0
+    for first in range(0,len(mix),block):
+        start = max(0,first-rate)
+        wave = torch.from_numpy(mix[start:first+block].T.copy()).cuda().float().div_(32768)
+        ref = wave.mean(dim=0)
+        mean, scale = ref.mean(), ref.std().clamp_min(1e-6)
+        with torch.autocast("cuda", dtype=torch.float16):
+            stems = apply_model(model, ((wave-mean)/scale)[None], shifts=0, split=True,
+                                overlap=.12, device="cuda")
+        vocals = stems[0, model.sources.index("vocals")].float().mean(dim=0)*scale + mean
+        chunk = resample(vocals,rate,16000).clamp(-1,1).mul(32767).short().cpu().numpy()
+        offset = start*16000//rate
+        overlap = last-offset
+        if overlap:
+            ramp = np.linspace(0,1,overlap,dtype=np.float32)
+            mono[offset:last] = np.rint(mono[offset:last]*(1-ramp)+chunk[:overlap]*ramp)
+        last = offset+len(chunk)
+        mono[offset+overlap:last] = chunk[overlap:]
+        del wave,ref,stems,vocals
+    del model
     wavfile.write(vocals_path, 16000, mono)
     return mono
 
@@ -210,6 +225,8 @@ def analyze(meta, tmp):
     proxy_time = perf_counter()-started
     started = perf_counter()
     audio = separate_vocals(mix, tmp / "vocals.wav") if meta["audio"] else None
+    gc.collect()
+    torch.cuda.empty_cache()
     vocal_time = perf_counter()-started
     print(f"Single proxy {proxy_time:.2f}s, Demucs vocals {vocal_time:.2f}s", flush=True)
     speaker = SpeakerModel()

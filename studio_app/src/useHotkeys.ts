@@ -1,12 +1,19 @@
 import { useEffect } from 'react'
-import { approve, go, history, keyframe, navigate, preset, setLayout, split, useStudio } from './store'
+import { approve, flag, go, history, keyframe, navigate, preset, setLayout, split, toggleTracking, useStudio } from './store'
 
 export default function useHotkeys() {
   useEffect(()=>{
     const action=(event:KeyboardEvent)=>{
       const element=event.target as HTMLElement|null
-      if(element?.closest('input,textarea,select,[contenteditable=true]')||event.altKey)return
       const s=useStudio.getState(), key=event.key.toLowerCase(), ctrl=event.ctrlKey||event.metaKey
+      if(ctrl&&key==='k'){
+        event.preventDefault();useStudio.setState({palette:s.palette?undefined:'commands'});return
+      }
+      if(key==='escape'){
+        useStudio.setState(s.palette?{palette:undefined}:s.exportOpen?{exportOpen:false}:
+          s.projectPicker?{projectPicker:false}:{trackMode:false});return
+      }
+      if(s.palette||s.exportOpen||element?.closest('input,textarea,select,[contenteditable=true]')||event.altKey)return
       if(ctrl){
         if(key==='z'||key==='y'){event.preventDefault();history(key==='z'&&!event.shiftKey)}
         return
@@ -16,6 +23,7 @@ export default function useHotkeys() {
         '5':()=>setLayout('blur_fit',true),' ':approve,p:()=>{if(s.media?.proxy==='ready')useStudio.setState({playing:!s.playing})},
         l:()=>useStudio.setState({loop:!s.loop}),',':()=>{useStudio.setState({playing:false});go(s.frame-1)},
         '.':()=>{useStudio.setState({playing:false});go(s.frame+1)},k:keyframe,s:split,
+        t:toggleTracking,f:flag,'?':()=>useStudio.setState({palette:'help'}),
         '[':()=>navigate(-1),']':()=>navigate(1),arrowup:()=>navigate(-1),arrowdown:()=>navigate(1),
       }
       if(handlers[key]){event.preventDefault();if(!event.repeat||[',','.','arrowup','arrowdown'].includes(key))handlers[key]()}

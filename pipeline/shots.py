@@ -86,8 +86,9 @@ def detect(path, start, duration, tmp):
         difference = np.abs(rgb[a:b].astype(np.int16) - rgb[a-1:b-1]).mean(axis=(1, 2, 3))
         cuts.add(int(a + np.argmax(difference)))
     cuts = sorted(cuts)
+    audio = next((s for s in meta if s["codec_type"]=="audio"),{})
     return dict(version=3, source=str(path), fps=str(fps), width=w, height=h,
                 active_y=top, active_h=ah, crop_w=int(ah*9/16), first=first,
                 source_frames=total, shot_decode=decode_mode, shot_decode_seconds=round(decode_seconds,3),
-                frames=count, audio=any(s["codec_type"]=="audio" for s in meta),
+                frames=count, audio=bool(audio), audio_bitrate=int(audio.get("bit_rate") or 0),
                 shots=[dict(start=first+a,end=first+b-1) for a,b in zip(cuts,cuts[1:])])

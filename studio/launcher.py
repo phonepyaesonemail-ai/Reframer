@@ -12,14 +12,6 @@ def require_build():
         raise RuntimeError("Build the Studio frontend with npm ci and npm run build in studio_app")
 
 
-class DesktopActions:
-    def __init__(self, project):
-        self.project = project
-
-    def open_output(self):
-        return self.project.open_output()
-
-
 def launch(path, *, verify=False):
     import webview
 
@@ -40,8 +32,8 @@ def launch(path, *, verify=False):
             if monotonic()>deadline or not worker.is_alive():
                 raise RuntimeError("Studio server could not start")
             sleep(.05)
-        window=webview.create_window("Reframer Pro Studio",f"http://127.0.0.1:{port}/",
-            js_api=DesktopActions(app.state.project),width=1440,height=900,
+        window=webview.create_window("Reframer Apex Studio",f"http://127.0.0.1:{port}/",
+            width=1440,height=900,
             maximized=not verify,background_color="#0B0D12")
         def check():
             deadline=monotonic()+25

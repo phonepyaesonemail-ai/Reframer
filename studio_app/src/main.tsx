@@ -9,6 +9,7 @@ import ShotQueuePanel from './ShotQueuePanel'
 import MonitorStage from './MonitorStage'
 import InspectorPanel from './InspectorPanel'
 import TimelinePanel from './TimelinePanel'
+import CommandPalette from './CommandPalette'
 import useHotkeys from './useHotkeys'
 import './style.css'
 
@@ -26,7 +27,7 @@ function App() {
   return <div className="app dark bg-studio text-slate-200" data-studio-ready={project?'true':undefined}>
     <TopBar/>
     {error&&<div role="alert" className="error-strip">{error}</div>}
-    {project?<PanelGroup direction="vertical" className="workspace">
+    {project?<PanelGroup key={project.id} direction="vertical" className="workspace">
       <Panel defaultSize={74} minSize={45}>
         <PanelGroup direction="horizontal">
           <Panel defaultSize={22} minSize={15}><ShotQueuePanel/></Panel>
@@ -39,6 +40,7 @@ function App() {
       <PanelResizeHandle className="resize horizontal"/>
       <Panel defaultSize={26} minSize={15}><TimelinePanel/></Panel>
     </PanelGroup>:<main className="empty">Loading project…</main>}
+    <CommandPalette/>
   </div>
 }
 

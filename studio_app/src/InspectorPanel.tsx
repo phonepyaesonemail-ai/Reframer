@@ -1,7 +1,7 @@
-import { Check, ChevronDown, DiamondPlus, Focus, RotateCcw, ScanLine, Scissors, Trash2 } from 'lucide-react'
+import { Check, ChevronDown, Crosshair, DiamondPlus, Flag, Focus, RotateCcw, ScanLine, Scissors, Trash2 } from 'lucide-react'
 import { basicPose, interpolation, pose, timecode, transforms, words } from './model'
 import type { Interpolation, Pose } from './model'
-import { approve, clearKeys, current, go, keyframe, merge, placement, preset, reset, setLayout, split, updateEntry, useStudio } from './store'
+import { approve, clearKeys, current, flag, go, keyframe, merge, placement, preset, reset, setLayout, split, toggleTracking, updateEntry, useStudio } from './store'
 
 export default function InspectorPanel() {
   const s=useStudio(),e=current(s),project=s.project
@@ -35,6 +35,8 @@ export default function InspectorPanel() {
             onKeyDown={v=>{if(v.key==='Enter')v.currentTarget.blur()}}/></label>)}
       </div>
       <div className="inspector-section"><h3>Motion</h3>
+        <button className={`wide ${s.trackMode?'selected':''}`} disabled={!!s.working}
+          aria-pressed={s.trackMode} onClick={toggleTracking}><Crosshair size={14}/> AI Track Object <kbd>T</kbd></button>
         <select aria-label="Interpolation" value={interpolation(e)} disabled={e.mode!=='crop'} onChange={v=>{
           const value=v.target.value as Interpolation
           updateEntry({interpolation:value,...(value==='static'?pose(e,s.frame):{})})
@@ -49,6 +51,8 @@ export default function InspectorPanel() {
           <button onClick={clearKeys}>Clear keyframes</button></div>}
       </div>
       <div className="inspector-section"><h3>Shot</h3>
+        <button className={`wide ${e.manual_flag?'selected':''}`} aria-pressed={!!e.manual_flag}
+          onClick={flag}><Flag size={14}/> {e.manual_flag?'Unflag':'Flag'} <kbd>F</kbd></button>
         <div className="action-grid"><button disabled={s.frame<=e.start} onClick={split}><Scissors size={14}/> Split at Playhead</button>
           <button disabled={s.entries.at(-1)?.id===e.id} onClick={merge}>Merge with Next</button></div>
         <button className="wide" onClick={reset}><RotateCcw size={14}/> Reset to AI Plan</button>

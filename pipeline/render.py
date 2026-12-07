@@ -5,9 +5,9 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .media import ff, seconds, tool
+from .media import seconds, tool
 
-PRESETS = {"mezzanine": 18, "high": 14, "lossless": None}
+PRESETS = {"mezzanine": 18, "high": 15, "lossless": None}
 
 
 def video_options(preset):
@@ -187,23 +187,24 @@ class RenderCancelled(Exception):
 
 def audio_options(normalize, audio):
     if normalize and audio:
-        return ["-af","loudnorm=I=-16:TP=-1.5:LRA=11","-ar","48000","-c:a","aac","-b:a","256k"]
+        return ["-af","loudnorm=I=-16:TP=-1.5:LRA=11","-ar","48000","-c:a","aac","-b:a","192k"]
     return ["-c:a","copy"]
 
 
-def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="mezzanine"):
+def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="mezzanine",
+           *, sharpen_zoom=False, observed=None):
     if quality not in PRESETS:
         raise ValueError(f"Unknown quality preset: {quality}")
     moving_zoom=any(e["mode"]=="crop" and e.get("interpolation")!="static" and
                     len({p["zoom"] for p in e.get("keyframes",[]) if isinstance(p,dict)})>1
                     for e in plan["entries"])
-    if quality!="lossless" and not moving_zoom:
+    if plan.get("version",1)<5 and quality!="lossless" and not moving_zoom and not sharpen_zoom:
         return _fast_render(plan,output,normalize_audio,quality,progress,cancel)
     if plan.get("version",1)<3:
         raise ValueError("Literal lossless export requires a Studio plan")
     import cv2
 
-    from .geometry import compose
+    from .geometry import compose, recover_detail
 
     entries,fps = validate(plan)
     capture = cv2.VideoCapture(str(plan["source"]))
@@ -221,6 +222,7 @@ def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="
             args = [tool("ffmpeg"),"-nostdin","-hide_banner","-loglevel","error","-y",
                     "-f","rawvideo","-pixel_format","bgr24","-video_size","1080x1920",
                     "-framerate",str(fps),"-i","pipe:0","-an","-filter_threads","4",
+                    *(["-vf","scale=out_color_matrix=bt709,format=yuv420p"] if quality!="lossless" else []),
                     "-c:v","h264_nvenc",*video_options(quality),
                     "-color_primaries","bt709","-color_trc","bt709","-g","300","-bf","0",
                     "-forced-idr","1","-/force_key_frames",str(cuts),
@@ -232,17 +234,20 @@ def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="
                 done = 0
                 try:
                     for entry in entries:
+                        sharpen = sharpen_zoom and recover_detail(plan,entry)
                         for frame in range(entry["start"],entry["end"]+1):
                             if cancel is not None and cancel.is_set():
                                 raise RenderCancelled()
                             ok,image = capture.read()
                             if not ok:
                                 raise RuntimeError(f"Cannot decode source frame {frame}")
-                            pixels = compose(image,plan,entry,frame)
+                            pixels = compose(image,plan,entry,frame,sharpen=sharpen)
                             encoder.stdin.write(memoryview(pixels).cast("B"))
                             done += 1
                             if progress and (done%8==0 or done==plan["frames"]):
                                 progress(done,plan["frames"])
+                            if observed and (done%8==0 or done==plan["frames"]) and encoded.is_file():
+                                observed(done,plan["frames"],encoded.stat().st_size)
                         if not progress:
                             print(f"Rendered {done}/{plan['frames']} frames",flush=True)
                     encoder.stdin.close()
@@ -259,12 +264,18 @@ def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="
                 raise RenderCancelled()
             audio = (["-ss",seconds(plan["first"],fps),"-i",plan["source"]]
                      if plan["audio"] else [])
-            ff(["-loglevel","error","-i",encoded,*audio,"-map","0:v:0",
+            color_metadata = ("colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"
+                              if quality!="lossless" else
+                              "colour_primaries=1:transfer_characteristics=1:matrix_coefficients=0:video_full_range_flag=1")
+            run_ffmpeg(["-loglevel","error","-i",encoded,*audio,"-map","0:v:0",
                 *(["-map","1:a:0"] if audio else []),"-t",seconds(plan["frames"],fps),
-                "-c:v","copy",*audio_options(normalize_audio,audio),"-movflags","+faststart",
-                "-video_track_timescale",fps.numerator,tmp/"final.mp4"])
+                "-c:v","copy","-bsf:v","h264_metadata="+color_metadata,
+                *audio_options(normalize_audio,audio),"-movflags","+faststart+write_colr",
+                "-video_track_timescale",fps.numerator,tmp/"final.mp4"],tmp,cancel)
             if cancel is not None and cancel.is_set():
                 raise RenderCancelled()
             (tmp/"final.mp4").replace(output)
+            if observed:
+                observed(plan["frames"],plan["frames"],output.stat().st_size)
     finally:
         capture.release()

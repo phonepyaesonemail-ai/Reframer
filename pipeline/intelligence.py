@@ -1,7 +1,9 @@
 from fractions import Fraction
+import gc
 from time import perf_counter
 
 import cv2
+import torch
 
 from .cast_memory import CastMemory
 from .depth_focus import DepthFocus, score_tracks
@@ -31,35 +33,42 @@ def sampled_frames(capture, shot, proxy_count):
 def inspect(tracks, tmp, timings):
     stages = {"depth_focus": DepthFocus, "cast_reid": lambda: CastMemory(float(Fraction(tracks["fps"]))),
               "text_guard": TextGuard}
-    for name, constructor in stages.items():
-        start = perf_counter()
-        stages[name] = constructor()
-        timings[name] = perf_counter()-start
     timings.update(saliency=0., visual_sample_decode=0.)
     capture = cv2.VideoCapture(str(tmp/"proxy.mp4"))
     try:
         count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         if count <= 0:
             raise RuntimeError("Unable to open proxy for visual analysis")
-        crop_ratio = tracks["crop_w"]/tracks["width"]
-        for index,shot in enumerate(tracks["shots"],1):
+        def sample(shot):
             start = perf_counter()
-            sample = sampled_frames(capture,shot,count)
+            frames = sampled_frames(capture,shot,count)
             timings["visual_sample_decode"] += perf_counter()-start
+            return frames
+
+        # Keep short clips in RAM. Reuse the seekable proxy for feature films.
+        samples = [sample(shot) for shot in tracks["shots"]] if len(tracks["shots"])<=100 else None
+        def shot_samples():
+            for i,shot in enumerate(tracks["shots"]):
+                yield shot,samples[i] if samples is not None else sample(shot)
+
+        for name,constructor in stages.items():
             start = perf_counter()
-            score_tracks(shot,sample,stages["depth_focus"].maps([f for _,f in sample]))
-            timings["depth_focus"] += perf_counter()-start
+            model = constructor()
+            for shot,frames in shot_samples():
+                if name=="depth_focus":
+                    score_tracks(shot,frames,model.maps([f for _,f in frames]))
+                elif name=="cast_reid":
+                    model.update(shot,frames)
+                else:
+                    model.scan(shot,frames,tracks["crop_w"]/tracks["width"])
+            del model
+            gc.collect()
+            torch.cuda.empty_cache()
+            timings[name] = perf_counter()-start
+        for shot,frames in shot_samples():
             start = perf_counter()
-            saliency(shot,sample)
+            saliency(shot,frames)
             timings["saliency"] += perf_counter()-start
-            start = perf_counter()
-            stages["cast_reid"].update(shot,sample)
-            timings["cast_reid"] += perf_counter()-start
-            start = perf_counter()
-            stages["text_guard"].scan(shot,sample,crop_ratio)
-            timings["text_guard"] += perf_counter()-start
-            if index % 10 == 0 or index == len(tracks["shots"]):
-                print(f"Visual signals analyzed for {index}/{len(tracks['shots'])} shots",flush=True)
     finally:
         capture.release()
     for name in (*stages,"saliency","visual_sample_decode"):

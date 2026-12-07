@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { AudioLines, ChevronLeft, ChevronRight, Crosshair, Pause, Play, Repeat, ScanFace, Volume2, VolumeX } from 'lucide-react'
-import { api, timecode, transforms } from './model'
+import { AudioLines, ChevronLeft, ChevronRight, Crosshair, Pause, Play, Repeat, Route, ScanFace, Volume2, VolumeX } from 'lucide-react'
+import { api, projectUrl, timecode, transforms } from './model'
 import type { Track } from './model'
 import { current, go, tick, useStudio } from './store'
 import SourceCanvas, { drawSource } from './SourceCanvas'
@@ -12,6 +12,10 @@ export default function MonitorStage() {
   const seek=useStudio(s=>s.seek),playing=useStudio(s=>s.playing),loop=useStudio(s=>s.loop)
   const speed=useStudio(s=>s.speed),volume=useStudio(s=>s.volume),muted=useStudio(s=>s.muted)
   const overlay=useStudio(s=>s.overlay),safe=useStudio(s=>s.safe),frame=useStudio(s=>s.frame)
+  const motionTrail=useStudio(s=>s.motionTrail), entryId=useStudio(s=>current(s)?.id)
+  const committed=useStudio(s=>s.committed),saving=useStudio(s=>s.saving)
+  const sharpening=useStudio(s=>s.sharpenZoom)
+  const [still,setStill]=useState<{frame:number;rev:string;project:string;image:HTMLImageElement}>()
   const selected=useStudio(s=>current(s)?.shot_id), [tracks,setTracks]=useState<Track[]>([])
   const requested=useRef<number>()
   useEffect(()=>{
@@ -19,7 +23,17 @@ export default function MonitorStage() {
     if(overlay && selected!==undefined)void api<Track[]>(`/api/overlay/${selected}`).then(x=>{if(alive)setTracks(x)}).catch(()=>{})
     else setTracks([])
     return()=>{alive=false}
-  },[selected,overlay])
+  },[selected,overlay,project?.id])
+  useEffect(()=>{
+    if(playing||entryId===undefined||!project||!committed||saving!=='Saved')return
+    let active=true
+    const image=new Image()
+    const timer=window.setTimeout(()=>{
+      image.onload=()=>{if(active)setStill({frame,rev:committed,project:project.id,image})}
+      image.src=projectUrl(`/api/program/${entryId}/${frame}?rev=${committed}&sharpen=${sharpening}`,project.id)
+    },140)
+    return()=>{active=false;clearTimeout(timer);image.onload=null}
+  },[playing,entryId,project,frame,committed,saving,sharpening])
   useEffect(()=>{
     const v=video.current
     if(v){v.playbackRate=speed;v.volume=volume;v.muted=muted}
@@ -64,11 +78,13 @@ export default function MonitorStage() {
       const entry=current(state),points=entry?transforms(entry,state.frame):[]
       if(state.draft?.id===entry?.id && state.draft)points[state.draft.index]=state.draft.point
       drawSource(a,v,project.plan,entry,points,overlay?tracks:[],state.frame,state.boxIndex)
-      drawProgram(b,v,project.plan,entry,points,state.safe)
+      const native=!state.playing&&!state.draft&&state.saving==='Saved'&&still?.frame===state.frame&&
+        still.rev===state.committed&&still.project===project.id?still.image:undefined
+      drawProgram(b,v,project.plan,entry,points,state.safe,native)
     }
     repaint()
     return()=>{cancelAnimationFrame(id);sub();observer.disconnect()}
-  },[project,tracks,overlay])
+  },[project,tracks,overlay,still])
   if(!project)return null
   return <section className="monitor-panel">
     <video ref={video} className="decode-video" hidden={false} playsInline preload="auto"
@@ -96,6 +112,7 @@ export default function MonitorStage() {
       <button title="Mute" aria-label={muted?'Unmute':'Mute'} onClick={()=>useStudio.setState({muted:!muted})}>{muted?<VolumeX size={16}/>:<Volume2 size={16}/>}</button>
       <input aria-label="Volume" className="volume" type="range" min="0" max="1" step=".01" value={volume} onChange={e=>useStudio.setState({volume:+e.target.value,muted:false})}/>
       <button className={overlay?'selected':''} title="AI tracks" aria-label="AI tracks" onClick={()=>useStudio.setState({overlay:!overlay})}><ScanFace size={16}/></button>
+      <button className={motionTrail?'selected':''} title="Motion path trail" aria-label="Motion path trail" onClick={()=>useStudio.setState({motionTrail:!motionTrail})}><Route size={16}/></button>
       <button className={safe?'selected':''} title="Social safe zone" aria-label="Social safe zone" onClick={()=>useStudio.setState({safe:!safe})}><Crosshair size={16}/></button>
     </div>
   </section>

@@ -3,15 +3,17 @@ import type { Entry, Plan, Pose, Rect } from './model'
 import { fit, surface } from './SourceCanvas'
 
 export function drawProgram(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:Plan,
-                            entry:Entry|undefined,points:Pose[],safe:boolean) {
+                            entry:Entry|undefined,points:Pose[],safe:boolean,still?:HTMLImageElement) {
   const {ctx,w,h}=surface(canvas),f=fit(w,h,9/16)
   ctx.fillStyle='#090a0f';ctx.fillRect(f.x,f.y,f.w,f.h)
-  if(video.readyState<2||!f.w||!f.h)return
+  if((!still&&video.readyState<2)||!f.w||!f.h)return
   function image(r:Rect,d:Rect) {
     ctx.drawImage(video,r.x*video.videoWidth/plan.width,r.y*video.videoHeight/plan.height,
       r.w*video.videoWidth/plan.width,r.h*video.videoHeight/plan.height,d.x,d.y,d.w,d.h)
   }
-  if(entry?.mode==='blur_fit') {
+  if(still) {
+    ctx.drawImage(still,f.x,f.y,f.w,f.h)
+  } else if(entry?.mode==='blur_fit') {
     const base=box(plan,{x:.5,y:.5,zoom:1},9/16)
     ctx.save();ctx.beginPath();ctx.rect(f.x,f.y,f.w,f.h);ctx.clip()
     const margin=Math.max(3,f.w*.04)
@@ -25,9 +27,15 @@ export function drawProgram(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan
   } else image(box(plan,points[0]??{x:.5,y:.5,zoom:1},9/16),f)
   ctx.strokeStyle='#3b4a60';ctx.strokeRect(f.x+.5,f.y+.5,f.w-1,f.h-1)
   if(safe){
-    ctx.fillStyle='#12151e66';ctx.fillRect(f.x+f.w*.81,f.y+f.h*.23,f.w*.19,f.h*.61)
+    ctx.fillStyle='#12151e85';ctx.fillRect(f.x+f.w*.81,f.y+f.h*.23,f.w*.19,f.h*.61)
     ctx.fillRect(f.x,f.y+f.h*.82,f.w,f.h*.18)
     ctx.strokeStyle='#00d4ffaa';ctx.setLineDash([3,4])
     ctx.strokeRect(f.x+f.w*.065,f.y+f.h*.075,f.w*.71,f.h*.72);ctx.setLineDash([])
+    ctx.fillStyle='#b1e7f6bb'
+    for(const y of [.49,.58,.67,.76]) {
+      ctx.beginPath();ctx.arc(f.x+f.w*.905,f.y+f.h*y,Math.max(2,f.w*.026),0,Math.PI*2);ctx.fill()
+    }
+    ctx.fillRect(f.x+f.w*.09,f.y+f.h*.88,f.w*.55,1)
+    ctx.fillRect(f.x+f.w*.09,f.y+f.h*.91,f.w*.41,1)
   }
 }

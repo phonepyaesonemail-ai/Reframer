@@ -5,16 +5,23 @@ export type Keyframe = Pose & { t_norm: number }
 export type Entry = Partial<Pose> & {
   id: number; shot_id: number; start: number; end: number; mode: Layout; source?: string
   interpolation?: Interpolation; keyframes?: Keyframe[]; top_box?: Pose; bottom_box?: Pose
-  needs_review: boolean; approved?: boolean; qc_score?: number; qc_flags?: string[]
+  needs_review: boolean; approved?: boolean; manual_flag?: boolean; qc_score?: number; qc_flags?: string[]
   flag_reason?: string | null; real_cut?: boolean
   direction?: { shot_intent?: string; confidence?: number; reason?: string; cast_id?: string; selected_track_id?: number }
 }
 export type Plan = {
   source: string; fps: string; first: number; frames: number; source_frames?: number
   width: number; height: number; active_y: number; active_h: number; audio: boolean; entries: Entry[]
+  style?: Style; version?: number
 }
+export const styles = {
+  cinema_balanced:'Cinema Balanced', dynamic_action:'Dynamic Action',
+  dialogue_tight:'Dialogue Tight', documentary_steady:'Documentary Steady',
+} as const
+export type Style = keyof typeof styles
+export const filters = ['BLUR_FIT','SPLIT_STACK','EDGE_CLIP','EMPTY_RISK','LOW_CONF','MANUAL_FLAG','WIDE_SMALL_SUBJECT','FAST_PAN']
 export type Media = { proxy: string; waveform: string; proxy_error?: string }
-export type Project = { plan: Plan; baseline: Entry[]; revision: string; fps: number; title: string; cast: Record<number,string>; media: Media; waveform_url: string; proxy_url: string }
+export type Project = { id: string; plan: Plan; baseline: Entry[]; revision: string; fps: number; title: string; cast: Record<number,string>; media: Media; waveform_url: string; proxy_url: string }
 export type Track = { frame: number; x: number; y: number; w: number; h: number; cast_id?: string; focus_weight?: number; sharpness_score?: number; depth_foreground_score?: number }
 export const clamp = (x: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x))
 export const normalTime = (e: Entry, frame: number) => clamp((frame - e.start) / Math.max(1, e.end - e.start))
@@ -36,11 +43,12 @@ export function pose(e: Entry, frame: number): Pose {
   return { x: a.x + k * (b.x - a.x), y: a.y + k * (b.y - a.y), zoom: a.zoom + k * (b.zoom - a.zoom) }
 }
 export type Rect = { x: number; y: number; w: number; h: number }
+const pixel = (n:number) => n%1===.5 && Math.floor(n)%2===0 ? Math.floor(n) : Math.round(n)
 export function box(plan: Plan, point: Pose, aspect: number): Rect {
-  const cw = Math.round(Math.min(plan.width, plan.active_h * aspect) / clamp(point.zoom, 1, 1.4))
-  const ch = Math.round(Math.min(plan.active_h, plan.width / aspect) / clamp(point.zoom, 1, 1.4))
-  return { x: clamp(Math.round(point.x * plan.width - cw / 2), 0, plan.width - cw),
-    y: plan.active_y + clamp(Math.round(point.y * plan.active_h - ch / 2), 0, plan.active_h - ch), w: cw, h: ch }
+  const cw = pixel(Math.min(plan.width, plan.active_h * aspect) / clamp(point.zoom, 1, 1.4))
+  const ch = pixel(Math.min(plan.active_h, plan.width / aspect) / clamp(point.zoom, 1, 1.4))
+  return { x: clamp(pixel(point.x * plan.width - cw / 2), 0, plan.width - cw),
+    y: plan.active_y + clamp(pixel(point.y * plan.active_h - ch / 2), 0, plan.active_h - ch), w: cw, h: ch }
 }
 export function transforms(e: Entry, frame: number): Pose[] {
   if (e.mode === 'blur_fit') return []
@@ -67,11 +75,17 @@ export function timecode(frame: number, fps: number) {
   const nominal = Math.round(fps), s = Math.floor(frame / nominal), pad = (x: number) => String(x).padStart(2, '0')
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}.${pad(frame % nominal)}`
 }
-export const layoutName: Record<Layout,string> = { crop:'CROP', blur_fit:'BLUR', split_stack:'SPLIT' }
+export const layoutName: Record<Layout,string> = { crop:'CROP', blur_fit:'BLUR FIT', split_stack:'SPLIT STACK' }
 export const words = (x?: string | null) => x ? x.replaceAll('_',' ') : ''
 
-export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
-  const response = await fetch(path,{ method, ...(data === undefined ? {} : {
+let projectId = ''
+export const activateProject = (id:string) => { projectId=id }
+export function projectUrl(path:string,id=projectId) {
+  return id && !/[?&]project=/.test(path) ?
+    `${path}${path.includes('?')?'&':'?'}project=${encodeURIComponent(id)}` : path
+}
+export async function api<T>(path: string, method = 'GET', data?: unknown, id=projectId): Promise<T> {
+  const response = await fetch(projectUrl(path,id),{ method, ...(data === undefined ? {} : {
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
   }) })
   if (!response.ok) {

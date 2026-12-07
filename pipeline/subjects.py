@@ -7,6 +7,8 @@ def candidate_groups(shot):
     for kind in ("faces","objects"):
         for detection in shot[kind]:
             groups[kind,detection["id"]].append(detection)
+    if shot.get("foreground_subject"):
+        groups["foreground",0] = shot["foreground_subject"]
     return {key:group for key,group in groups.items()
             if len(group)>=2 and median(d["confidence"] for d in group)>=.33
             and median(d["h"] for d in group)>=.028}

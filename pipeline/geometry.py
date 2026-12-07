@@ -55,7 +55,18 @@ def clamp_pose(plan, x,y,zoom,aspect=9/16):
     return float(np.clip(x,halfw,1-halfw)),float(np.clip(y,halfh,1-halfh)),zoom
 
 
-def compose(image,plan,entry,frame,size=(1080,1920)):
+def recover_detail(plan,entry):
+    if plan["height"]<=720:
+        return True
+    if entry["mode"]=="blur_fit":
+        return False
+    if entry["mode"]=="split_stack":
+        return max(entry.get(name,{}).get("zoom",1) for name in ("top_box","bottom_box"))>1.15
+    zooms = [p["zoom"] for p in entry.get("keyframes",[]) if isinstance(p,dict)]
+    return max([entry.get("zoom",1),*zooms])>1.15
+
+
+def compose(image,plan,entry,frame,size=(1080,1920),*,sharpen=False):
     width,height = size
     top = plan["active_y"]
     active = image[top:top+plan["active_h"],:plan["width"]]
@@ -68,11 +79,19 @@ def compose(image,plan,entry,frame,size=(1080,1920)):
         fw,fh = max(1,round(w*scale)),max(1,round(h*scale))
         x,y = (width-fw)//2,(height-fh)//2
         bg[y:y+fh,x:x+fw] = cv2.resize(active,(fw,fh),interpolation=cv2.INTER_LANCZOS4)
-        return bg
-    boxes = framing_boxes(plan,entry,frame)
-    pieces = []
-    for i,(x,y,w,h) in enumerate(boxes):
-        out_height = height if len(boxes)==1 else (height//2 if i==0 else height-height//2)
-        pieces.append(cv2.resize(active[y:y+h,x:x+w],(width,out_height),
-                                 interpolation=cv2.INTER_LANCZOS4))
-    return pieces[0] if len(pieces)==1 else np.vstack(pieces)
+        program = bg
+    else:
+        boxes = framing_boxes(plan,entry,frame)
+        pieces = []
+        for i,(x,y,w,h) in enumerate(boxes):
+            out_height = height if len(boxes)==1 else (height//2 if i==0 else height-height//2)
+            pieces.append(cv2.resize(active[y:y+h,x:x+w],(width,out_height),
+                                     interpolation=cv2.INTER_LANCZOS4))
+        program = pieces[0] if len(pieces)==1 else np.vstack(pieces)
+    if sharpen:
+        # Same 3x3 binomial kernel and amount as FFmpeg's luma-only unsharp.
+        luma = cv2.cvtColor(program,cv2.COLOR_BGR2GRAY)
+        soft = cv2.GaussianBlur(luma,(3,3),0)
+        detail = cv2.addWeighted(luma,.35,soft,-.35,128)
+        program = cv2.addWeighted(program,1,cv2.cvtColor(detail,cv2.COLOR_GRAY2BGR),1,-128)
+    return program

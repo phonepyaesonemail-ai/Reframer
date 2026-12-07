@@ -2,7 +2,11 @@ import { useRef } from 'react'
 import type { PointerEvent, RefObject } from 'react'
 import { box, clamp, transforms } from './model'
 import type { Entry, Plan, Pose, Rect, Track } from './model'
-import { current, placement, useStudio } from './store'
+import { current, editNode, go, placement, trackObject, useStudio } from './store'
+
+function nodePosition(p:Pose,area:Rect) {
+  return {x:area.x+area.w*p.x,y:area.y+area.h*p.y}
+}
 
 export function surface(canvas: HTMLCanvasElement) {
   const dpr=window.devicePixelRatio||1, w=canvas.clientWidth, h=canvas.clientHeight
@@ -62,10 +66,22 @@ export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:
     for(const x of [r.x,r.x+r.w]) for(const y of [r.y,r.y+r.h]) ctx.fillRect(x-2.5,y-2.5,5,5)
     if(boxes.length===2) {ctx.font='bold 10px sans-serif';ctx.fillText(i?'BOTTOM (B)':'TOP (A)',r.x+6,r.y+15)}
   })
+  if(e.mode==='crop' && e.keyframes?.length && useStudio.getState().motionTrail) {
+    const nodes=e.keyframes.map(k=>nodePosition(active?.node===k.t_norm?active.point:k,area))
+    ctx.strokeStyle='#fbbf24';ctx.lineWidth=1.6;ctx.beginPath()
+    nodes.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.stroke()
+    ctx.lineWidth=1
+    nodes.forEach((p,i)=>{
+      const key=e.keyframes![i], now=Math.abs(e.start+key.t_norm*(e.end-e.start)-frame)<.51
+      ctx.fillStyle=now?'#fff0b9':'#fbbf24'
+      ctx.beginPath();ctx.arc(p.x,p.y,now?4.5:2.7,0,2*Math.PI);ctx.fill()
+    })
+  }
 }
 
 export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElement>}) {
-  const drag=useRef<{index:number;point:Pose;start:{x:number;y:number};resize:boolean;distance:number;center:{x:number;y:number}}>()
+  const drag=useRef<{index:number;point:Pose;start:{x:number;y:number};resize:boolean;distance:number;center:{x:number;y:number};node?:number}>()
+  const trackMode=useStudio(s=>s.trackMode),working=useStudio(s=>s.working)
   const locate=(ev:PointerEvent<HTMLCanvasElement>)=>{
     const r=ev.currentTarget.getBoundingClientRect()
     const s=useStudio.getState(),p=s.project?.plan
@@ -76,7 +92,32 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     const found=locate(ev)
     if(!found || ev.button!==0)return
     const {s,p,f,x,y}=found,e=current(s)
-    if(!e || e.mode==='blur_fit')return
+    if(!e || s.working)return
+    const area=project({x:0,y:p.active_y,w:p.width,h:p.active_h},f,p)
+    if(s.trackMode) {
+      if(x>=area.x&&x<=area.x+area.w&&y>=area.y&&y<=area.y+area.h) {
+        void trackObject((x-area.x)/area.w,(y-area.y)/area.h)
+      }
+      return
+    }
+    if(e.mode==='blur_fit')return
+    if(s.motionTrail&&e.mode==='crop') {
+      let nearest=9
+      let match=e.keyframes?.find(k=>Math.abs(e.start+k.t_norm*(e.end-e.start)-s.frame)<.51 &&
+        Math.hypot(nodePosition(k,area).x-x,nodePosition(k,area).y-y)<9)
+      if(!match)for(const k of e.keyframes??[]) {
+        const p=nodePosition(k,area), distance=Math.hypot(p.x-x,p.y-y)
+        if(distance<nearest){nearest=distance;match=k}
+      }
+      if(match) {
+        go(e.start+match.t_norm*(e.end-e.start))
+        useStudio.setState({playing:false})
+        ev.currentTarget.setPointerCapture(ev.pointerId)
+        drag.current={index:0,point:match,start:{x,y},resize:false,distance:0,
+          center:nodePosition(match,area),node:match.t_norm}
+        return
+      }
+    }
     const points=transforms(e,s.frame)
     const boxes=points.map(point=>project(box(p,point,e.mode==='split_stack'?9/8:9/16),f,p))
     const distances=boxes.map(b=>Math.hypot(x-(b.x+b.w/2),y-(b.y+b.h/2)))
@@ -101,9 +142,21 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
       point={...d.point,x:snap??suggested,y:d.point.y+(y-d.start.y)/(f.h*p.active_h/p.height)}
     }
     if(final && Math.hypot(x-d.start.x,y-d.start.y)<1) useStudio.setState({draft:undefined})
+    else if(d.node!==undefined) {
+      if(final)editNode(d.node,point)
+      else {
+        const entry=current(v.s)
+        if(entry)useStudio.setState({draft:{id:entry.id,index:0,point,node:d.node}})
+      }
+    }
     else placement(point,d.index,!final)
     if(final)drag.current=undefined
   }
-  return <canvas aria-label="Source framing canvas" ref={canvas} onPointerDown={down}
-    onPointerMove={e=>move(e)} onPointerUp={e=>move(e,true)} onPointerCancel={()=>{drag.current=undefined;useStudio.setState({draft:undefined})}} />
+  return <div className="source-surface">
+    <canvas aria-label="Source framing canvas" ref={canvas} className={trackMode?'tracking-cursor':''} onPointerDown={down}
+      onPointerMove={e=>move(e)} onPointerUp={e=>move(e,true)} onPointerCancel={()=>{drag.current=undefined;useStudio.setState({draft:undefined})}} />
+    {(trackMode||working==='Tracking object…')&&<div className="track-hint" role="status">
+      {working?<><i/>{working}</>:'Choose the object in the source frame'}
+    </div>}
+  </div>
 }
