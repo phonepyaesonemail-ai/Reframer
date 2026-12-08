@@ -12,9 +12,9 @@ import torch
 from python_speech_features import mfcc
 from scipy.io import wavfile
 
-from .media import ff, seconds
 from .geometry import crop_active
-from .vad import vocal_intervals, waveform
+from .vad import speech_analysis, waveform
+from .face_alignment import aligned_chip, detect_landmarks
 from .video_io import FrameReader
 
 ASD_THRESHOLD = 0.5
@@ -52,7 +52,10 @@ class SpeakerModel:
         return self.head(av).softmax(dim=-1)[:, 1].tolist()
 
 
-def face_chip(gray, box):
+def face_chip(gray, box, landmarks=None):
+    chip = aligned_chip(gray,landmarks)
+    if chip is not None:
+        return chip
     x, y, w, h = box
     side = max(w, h)
     affine = np.float32([[side / 112, 0, x + w/2 - side/2],
@@ -62,57 +65,99 @@ def face_chip(gray, box):
                           borderMode=cv2.BORDER_REPLICATE)
 
 
-def boxed_tracks(images, detector):
+def boxed_tracks(images, detector, *, imgsz=640, threshold=.10, step=1):
     from ultralytics.trackers.byte_tracker import BYTETracker
     from ultralytics.utils import IterableSimpleNamespace, YAML
     from ultralytics.utils.checks import check_yaml
 
     tracker = BYTETracker(IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml"))),
-                          frame_rate=25)
+                          frame_rate=25/step)
+    tracker.args.track_low_thresh = min(.10,threshold)
+    if imgsz==960:
+        tracker.args.track_high_thresh = .19
+        tracker.args.new_track_thresh = .20
     index = 0
     while batch := list(islice(images, 16)):
-        results = detector.predict(batch, batch=16, device=0, half=True, imgsz=640,
-                                   conf=.10, verbose=False)
+        results = detector.predict(batch, batch=16, device=0, half=True, imgsz=imgsz,
+                                   conf=threshold, verbose=False)
         for frame, result in zip(batch, results):
             boxes = tracker.update(result.boxes.cpu().numpy())
             yield index, frame, boxes
-            index += 1
+            index += step
 
 
-def track_faces(images, detector, width, height, audio, speaker):
+def continuous_scores(chips,audio,speaker):
+    if audio is None:
+        return np.zeros(len(chips))
+    total,weights = np.zeros(len(chips)),np.zeros(len(chips))
+    for begin in range(0,len(chips),250):
+        end = min(begin+275,len(chips))
+        blend = np.ones(end-begin)
+        if begin:
+            blend[:min(25,len(blend))] = np.linspace(.02,1,min(25,len(blend)))
+        if end<len(chips):
+            blend[-25:] = np.linspace(1,.02,25)
+        scores = speaker.score(audio[begin*640:end*640],chips[begin:end])
+        total[begin:end] += blend*scores
+        weights[begin:end] += blend
+        if end==len(chips):
+            break
+    return total/weights
+
+
+def track_faces(images, detector, width, height, audio, speaker, landmark_detector, frame_at, *, count):
     tracks = {}
-    for i, frame, boxes in boxed_tracks(images, detector):
-        if len(boxes):
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    step = 2 if count>=48 else 1
+    for i,frame,boxes in boxed_tracks(islice(images,0,None,step),detector,imgsz=960,threshold=.08,step=step):
         for x1, y1, x2, y2, ident, confidence, _, _ in boxes.tolist():
             box = (x1, y1, x2-x1, y2-y1)
-            tracks.setdefault(int(ident), []).append((i, box, confidence, face_chip(gray, box)))
+            track = tracks.setdefault(int(ident),[])
+            points = detect_landmarks(landmark_detector,frame,box) if len(track)%3==0 else None
+            track.append((i,box,confidence,points))
     output = []
     for tid, track in tracks.items():
         begin = 0
         while begin < len(track):
             end = begin + 1
             first = track[begin][0]
-            while end < len(track) and track[end][0]-first < 100 and track[end][0]-track[end-1][0] <= 5:
+            while end < len(track) and track[end][0]-track[end-1][0] <= 4:
                 end += 1
-            visible = {i: (box, confidence, chip) for i, box, confidence, chip in track[begin:end]}
+            observed = track[begin:end]
             last = track[end-1][0]
-            chips = [visible[min(visible, key=lambda k: abs(k-i))][2]
-                     for i in range(first, last + 1)]
-            scores = (speaker.score(audio[first*640:(last+1)*640], chips)
-                      if audio is not None else [0.] * len(chips))
-            for i, ((x, y, w, h), confidence, _) in visible.items():
+            frames = np.arange(first,last+1)
+            indices = [row[0] for row in observed]
+            boxes = np.array([row[1] for row in observed])
+            boxes = np.column_stack([np.interp(frames,indices,boxes[:,axis]) for axis in range(4)])
+            points = [(i,(landmarks-np.array(box[:2]))/np.maximum(1.,box[2:])) for i,box,_,landmarks
+                      in observed if landmarks is not None]
+            transforms = {}
+            if points:
+                indices_landmarks,normalized = zip(*points)
+                keys = np.asarray(normalized).reshape(-1,10)
+                for j,(i,box) in enumerate(zip(frames,boxes)):
+                    if min(abs(i-p) for p in indices_landmarks)<=4:
+                        rel = np.array([np.interp(i,indices_landmarks,keys[:,axis])
+                                        for axis in range(10)]).reshape(5,2)
+                        transforms[j] = rel*box[2:]+box[:2]
+            scores = np.zeros(len(frames))
+            if audio is not None:
+                chips = [face_chip(cv2.cvtColor(frame_at(int(i)),cv2.COLOR_BGR2GRAY),box,transforms.get(j))
+                         for j,(i,box) in enumerate(zip(frames,boxes))]
+                scores = continuous_scores(chips,audio[first*640:(last+1)*640],speaker)
+            confidence = np.interp(frames,indices,[row[2] for row in observed])
+            for j,(i,(x,y,w,h)) in enumerate(zip(frames,boxes)):
+                points = transforms.get(j)
                 output.append(dict(sample=i, id=tid, x=(x+w/2)/width, y=(y+h/2)/height,
-                                   w=w/width, h=h/height, confidence=confidence,
-                                   score=scores[i-first]))
+                                   w=w/width, h=h/height, confidence=float(confidence[j]),
+                                   score=float(scores[j]),lip_sync_confidence=float(scores[j]),
+                                   landmarks=(points/[width,height]).tolist() if points is not None else None))
             begin = end
     return output
 
 
 def track_objects(images, yolo, width, height, step=1):
     output, previous = [], {}
-    for i, _, boxes in boxed_tracks(islice(images, 0, None, step), yolo):
-        i *= step
+    for i,_,boxes in boxed_tracks(islice(images,0,None,step),yolo,step=step):
         for x1, y1, x2, y2, ident, conf, kind, _ in boxes.tolist():
             ident = int(ident)
             x, y = (x1+x2)/(2*width), (y1+y2)/(2*height)
@@ -129,6 +174,32 @@ def track_objects(images, yolo, width, height, step=1):
 def proxy_slice(reader, first, count, plan, shot):
     for index in range(first,first+count):
         yield crop_active(reader.read(index),plan,shot)
+
+
+def native_faces(faces,shot,proxy_first,source_first,fps):
+    tracks = {}
+    for detection in faces:
+        tracks.setdefault(detection["id"],[]).append(detection)
+    output = []
+    for group in tracks.values():
+        breaks = np.flatnonzero(np.diff([d["sample"] for d in group])>1)+1
+        for batch in np.split(np.arange(len(group)),breaks):
+            records = [group[i] for i in batch]
+            times = [float(source_first+Fraction(proxy_first+d["sample"],25)*fps) for d in records]
+            left = max(shot["start"],round(times[0]))
+            right = min(shot["end"],round(times[-1]))
+            frames = np.arange(left,right+1)
+            scores = np.interp(frames,times,[d["score"] for d in records])
+            geometry = ("x","y","w","h","confidence")
+            values = np.column_stack([np.interp(frames,times,[d[k] for d in records]) for k in geometry])
+            nearest = np.clip(np.rint((frames-source_first)*25/float(fps)).astype(int)-proxy_first,
+                              records[0]["sample"],records[-1]["sample"])
+            for frame,sample,score,shape in zip(frames,nearest,scores,values):
+                reference = records[sample-records[0]["sample"]]
+                output.append({**reference,**dict(zip(geometry,map(float,shape))),
+                               "frame":int(frame),"sample":int(sample),"score":float(score),
+                               "lip_sync_confidence":float(score)})
+    return output
 
 
 @torch.inference_mode()
@@ -178,11 +249,10 @@ def audio_intelligence(meta,folder):
     torch.cuda.empty_cache()
     vocal_time = perf_counter()-began
     began = perf_counter()
-    fps = Fraction(meta["fps"])
     rate, source_audio = wavfile.read(folder/"mix.wav",mmap=True)
-    voice = vocal_intervals(audio,fps,meta["first"],meta["frames"])
+    speech = speech_analysis(audio,meta,folder)
     peaks = waveform(source_audio,rate)
-    return dict(vocal_intervals=voice,waveform=peaks,audio_analysis="htdemucs_vocals",
+    return dict(**speech,waveform=peaks,audio_analysis="htdemucs_silero_yamnet_whisper_ecapa",
                 analysis_timings={"vocals":round(vocal_time,3),"vad_waveform":round(perf_counter()-began,3)})
 
 
@@ -192,7 +262,7 @@ def analyze(meta, folder, journal=None):
     cv2.setNumThreads(2)
     fps = Fraction(meta["fps"])
     audio = wavfile.read(folder/"vocals.wav",mmap=True)[1] if meta["audio"] else None
-    speaker = face_detector = yolo = None
+    speaker = face_detector = yolo = landmark_detector = None
     with FrameReader(folder/"proxy.mp4",cache=8) as reader:
         native = [meta["first"]+min(meta["frames"]-1,round(i*fps/25)) for i in range(reader.count)]
         for i,shot in enumerate(meta["shots"]):
@@ -206,14 +276,25 @@ def analyze(meta, folder, journal=None):
                 if speaker is None:
                     speaker = SpeakerModel()
                     face_detector = YOLO(str(MODELS/"yolov8n-face.pt"))
-                    yolo = YOLO(str(MODELS/"yolo11n.pt"))
+                    yolo = YOLO(str(MODELS/"yolo11n-seg.pt"))
+                    landmark_detector = cv2.FaceDetectorYN.create(str(MODELS/"yunet.onnx"),"",(128,128),.55)
                 height,width = crop_active(reader.read(first),meta,shot).shape[:2]
                 faces = track_faces(proxy_slice(reader,first,stop-first,meta,shot),face_detector,width,height,
-                                    None if audio is None else audio[first*640:stop*640],speaker)
-                step = 4 if any(d["score"]>=ASD_THRESHOLD for d in faces) else 1
+                                    None if audio is None else audio[first*640:stop*640],speaker,landmark_detector,
+                                    lambda i:crop_active(reader.read(first+i),meta,shot),count=stop-first)
+                step = 4 if any(d["score"]>=ASD_THRESHOLD for d in faces) else 2
                 objects = track_objects(proxy_slice(reader,first,stop-first,meta,shot),yolo,width,height,step)
-            for detection in faces+objects:
+            for detection in objects:
+                detection["sample"] = int(detection["sample"])
                 detection["frame"] = native[first+detection["sample"]]
+            faces = native_faces(faces,shot,first,meta["first"],fps)
+            begin,end = shot["start"],shot["end"]+1
+            words = [w for w in meta.get("transcript",[]) if w["end"]>begin and w["start"]<end]
+            shot.update(transcript=" ".join(w["text"] for w in words),words=words,
+                        clause_boundaries=[f for f in meta.get("clause_boundaries",[]) if begin<=f<end],
+                        audio_speakers=[{**s,"start":max(begin,s["start"]),"end":min(end,s["end"])}
+                                        for s in meta.get("audio_speakers",[])
+                                        if s["end"]>begin and s["start"]<end])
             shot.update(faces=faces,objects=objects)
             if journal:
                 journal.save(i,shot)

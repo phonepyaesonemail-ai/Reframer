@@ -56,6 +56,7 @@ export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:
     ctx.setLineDash([])
   }
   boxes.forEach((r,i)=>{
+    if(e.split_kind==='cross_shot'&&i!==selected)return
     const color=i?'#af8cff':'#00d4ff'
     ctx.strokeStyle=color;ctx.lineWidth=i===selected?1.8:1;ctx.strokeRect(r.x,r.y,r.w,r.h)
     ctx.lineWidth=1;ctx.strokeStyle=i?'#af8cff60':'#00d4ff60'
@@ -125,6 +126,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     const preferred=boxes[s.boxIndex]
     const corner=(b:Rect)=>Math.min(...[b.x,b.x+b.w].flatMap(px=>[b.y,b.y+b.h].map(py=>Math.hypot(x-px,y-py))))
     let index=distances.indexOf(Math.min(...distances))
+    if(e.split_kind==='cross_shot')index=s.boxIndex
     if(preferred && corner(preferred)<11)index=s.boxIndex
     const b=boxes[index], center={x:b.x+b.w/2,y:b.y+b.h/2}
     ev.currentTarget.setPointerCapture(ev.pointerId)

@@ -2,6 +2,7 @@
 import subprocess
 
 from .geometry import active_rect, framing_boxes, recover_detail
+from .geometry import panel_rect, resolve_panel_frame
 from .media import ff, seconds
 from .video_io import render_source
 
@@ -56,6 +57,40 @@ def filter_entry(plan,entry,frame,source,output,label,sharpen=False,command_path
             f"{t}{d}overlay=(W-w)/2:(H-h)/2:format=yuv420{tail}{output}")
 
 
+def cross_graph(plan,entry,origin,label,fps,folder,sharpen):
+    a,b = (entry[k] for k in ("top_panel","bottom_panel"))
+    out_count = entry["end"]-entry["start"]+1
+    nodes = [f"[{label}]split[{label}0][{label}1]"]
+    for i,(key,panel) in enumerate(zip(("top_panel","bottom_panel"),(a,b))):
+        start,end = panel["start"],panel["end"]
+        name = f"{label}p{i}"
+        rect = panel_rect(plan,panel,start)
+        dynamic = ""
+        if panel.get("keyframes") and panel.get("interpolation")!="static":
+            events = []
+            previous = rect
+            for f in range(start+1,end+1):
+                current = panel_rect(plan,panel,f)
+                if current!=previous:
+                    changes = [f"crop@{name} {k} {v}" for k,v in zip(("w","h","x","y"),(*current[2:],*current[:2]))]
+                    events.append(seconds(f-start-.125,fps)+" "+", ".join(changes)+";")
+                    previous = current
+            if events:
+                path = folder/f"{name}.txt"
+                path.write_text("\n".join(events),encoding="ascii")
+                dynamic = f"sendcmd=f='{path.as_posix()}',"
+        order = " ".join(str(resolve_panel_frame(entry,key,f)-start)
+                         for f in range(entry["start"],entry["end"]+1))
+        pad = out_count-(end-start+1)
+        nodes.append(f"[{label}{i}]trim=start_frame={start-origin}:end_frame={end-origin+1},"
+            f"setpts=PTS-STARTPTS,{dynamic}{crop(rect,'@'+name)},"
+            f"scale=1080:960:flags=lanczos:param0=4:out_color_matrix=bt709,setsar=1,"
+            f"tpad=stop={pad}:stop_mode=clone,shuffleframes='{order}',setpts=N/({fps}*TB)[{name}]")
+    tail = ",unsharp=3:3:0.35:3:3:0.0" if sharpen and recover_detail(plan,entry) else ""
+    nodes.append(f"[{label}p0][{label}p1]vstack,drawbox=x=0:y=959:w=iw:h=2:color=0x0B0D12:t=fill{tail}")
+    return nodes
+
+
 def graph(plan,entries,fps,folder,sharpen,hardware):
     origin = entries[0]["start"]
     nodes = []
@@ -67,6 +102,11 @@ def graph(plan,entries,fps,folder,sharpen,hardware):
     else:
         nodes.append(f"[0:v]{decoding}[s0]")
     for i,(entry,label) in enumerate(zip(entries,labels)):
+        if entry.get("split_kind")=="cross_shot":
+            branch = cross_graph(plan,entry,origin,label,fps,folder,sharpen)
+            branch[-1] += f"[v{i}]"
+            nodes.extend(branch)
+            continue
         begin,end = entry["start"]-origin,entry["end"]+1-origin
         nodes.append(f"[{label}]trim=start_frame={begin}:end_frame={end},setpts=PTS-STARTPTS[in{i}]")
         command_path = None
@@ -115,13 +155,32 @@ def encode_native(plan,entries,fps,encoded,cuts,options,sharpen,progress,cancel,
             print(f"Native NVDEC render failed. Trying the software decoder. {exc}",flush=True)
 
 
+def preview_cross_nv12(read_frame,plan,entry,frame,sharpen=False):
+    graph = ["[0:v]format=yuv420p,split[a][b]"]
+    raw = []
+    for i,key in enumerate(("top_panel","bottom_panel")):
+        f = resolve_panel_frame(entry,key,frame)
+        raw.append(read_frame(f).tobytes())
+        rect = panel_rect(plan,entry[key],f)
+        label = "ab"[i]
+        graph.append(f"[{label}]trim=start_frame={i}:end_frame={i+1},setpts=PTS-STARTPTS,{crop(rect)},"
+                     f"scale=1080:960:flags=lanczos:param0=4:out_color_matrix=bt709,setsar=1[p{i}]")
+    tail = ",unsharp=3:3:0.35:3:3:0.0" if sharpen and recover_detail(plan,entry) else ""
+    graph.append(f"[p0][p1]vstack,drawbox=x=0:y=959:w=iw:h=2:color=0x0B0D12:t=fill{tail}[out]")
+    return preview_bytes(b"".join(raw),plan,";".join(graph))
+
+
 def preview_nv12(image,plan,entry,frame,sharpen=False):
     graph = "[0:v]format=yuv420p[src];"+filter_entry(plan,entry,frame,"[src]","[out]","still",sharpen)
+    return preview_bytes(image.tobytes(),plan,graph)
+
+
+def preview_bytes(raw,plan,graph):
     matrix = plan.get("source_color_space","bt709")
     matrix = matrix if matrix in {"bt709","smpte170m","bt470bg","smpte240m","bt2020nc"} else "bt709"
     result = ff(["-v","error","-f","rawvideo","-pix_fmt","nv12",
                  "-video_size",f"{plan['width']}x{plan['height']}","-colorspace",matrix,"-i","pipe:0",
                  "-filter_complex",graph,"-map","[out]","-frames:v","1","-pix_fmt","rgb24",
                  "-vcodec","png","-f","image2pipe","pipe:1"],
-                input=image.tobytes(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                input=raw,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     return result.stdout

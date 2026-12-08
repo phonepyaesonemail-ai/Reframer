@@ -29,8 +29,13 @@ def validate(plan, *, allow_empty=False):
         if start<expected or end<start or end>=stop or (not studio and start!=expected):
             raise ValueError(f"Invalid frame range in entry {entry['id']}")
         expected = end+1
-        if studio and entry["mode"]=="split_stack" and entry.get("source")!="manual_ui":
-            raise ValueError("Split-stack must be created in Studio")
+        if studio and entry["mode"]=="split_stack":
+            from .qc import validate_split_stack
+            from .schemas import PlanEntry
+            if plan.get("version",1)>=6:
+                PlanEntry.model_validate(entry)
+            if "top_box" in entry or entry.get("split_kind")=="cross_shot":
+                validate_split_stack(entry,plan)
     if not entries and not allow_empty:
         raise ValueError("Add at least one shot before exporting")
     if not studio and expected!=stop:
@@ -104,7 +109,7 @@ def mux_audio(plan, fps, tmp, normalize, trimmed):
 
 
 def render_rgb(plan,entries,fps,encoded,cuts,quality,sharpen_zoom,progress,cancel,total,observed):
-    from .geometry import compose, recover_detail
+    from .geometry import composed_frame, recover_detail
     from .video_io import FrameReader, render_source
 
     source,origin = render_source(plan)
@@ -129,8 +134,7 @@ def render_rgb(plan,entries,fps,encoded,cuts,quality,sharpen_zoom,progress,cance
                     for frame in range(entry["start"],entry["end"]+1):
                         if cancel is not None and cancel.is_set():
                             raise RenderCancelled()
-                        image = capture.read(frame-origin)
-                        pixels = compose(image,plan,entry,frame,sharpen=sharpen)
+                        pixels = composed_frame(lambda f:capture.read(f-origin),plan,entry,frame,sharpen=sharpen)
                         encoder.stdin.write(memoryview(pixels).cast("B"))
                         done += 1
                         if progress and (done%8==0 or done==total):

@@ -17,4 +17,7 @@ safetensors==0.5.3
 rapidocr-onnxruntime==1.4.4
 einops==0.8.2
 pywebview==5.4
-# Install facenet-pytorch==2.6.0 with --no-deps to retain the CUDA stack.
+faster-whisper==1.2.1
+ctranslate2==4.6.0
+silero-vad==6.2.0
+speechbrain==1.0.3

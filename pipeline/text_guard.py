@@ -2,6 +2,16 @@ import cv2
 import numpy as np
 
 
+def text_role(x,y,right,bottom,crop_ratio):
+    if y>=.78 or bottom<=.12:
+        return "subtitle"
+    if y>=.67:
+        return "lower_third"
+    if right-x>crop_ratio and y<.8 and bottom>.2:
+        return "title_card"
+    return "other"
+
+
 class TextGuard:
     def __init__(self):
         from rapidocr_onnxruntime import RapidOCR
@@ -11,18 +21,11 @@ class TextGuard:
 
     def scan(self, shot, sampled, crop_ratio):
         regions = []
-        faces = shot.get("faces", [])
-        if faces:
-            from .subjects import choose
-
-            primary, group = choose(shot)
-            if (primary and primary[0]=="faces" and
-                    np.median([d["w"]*d["h"] for d in group])>.15 and
-                    np.median([d.get("sharpness_score",0) for d in group])>=.65):
-                shot.update(text_regions=[],has_wide_text=False,text_guard_skipped="sharp_close_up")
-                return
-        for index in (1,3):
-            _, image = sampled[index]
+        seen = set()
+        for sample,image in sampled:
+            if sample in seen:
+                continue
+            seen.add(sample)
             h,w = image.shape[:2]
             if w>640:
                 image=cv2.resize(image,(640,max(1,round(h*640/w))),interpolation=cv2.INTER_AREA)
@@ -35,11 +38,21 @@ class TextGuard:
                 r,b = points.max(axis=0)
                 if b-y >= .022 and r-x >= .09:
                     lines.append((float(x),float(y),float(r),float(b)))
+            dedup = set()
             for x,y,r,b in lines:
                 row = [line for line in lines if min(b,line[3])-max(y,line[1])>0
                        and max(x-line[2],line[0]-r) < .10]
                 left, right = min(line[0] for line in row), max(line[2] for line in row)
-                if right-left > crop_ratio and (b-y >= .032 or len(row)>1):
-                    regions.append([round(a,4) for a in (left,y,right,b)])
+                top,bottom = min(line[1] for line in row),max(line[3] for line in row)
+                coords = tuple(round(float(np.clip(v,0,1)),4) for v in (left,top,right,bottom))
+                if coords in dedup:
+                    continue
+                dedup.add(coords)
+                x,y,r,b = coords
+                role = text_role(x,y,r,b,crop_ratio)
+                frame = min(shot["end"],shot["start"]+round(
+                    sample*(shot["end"]-shot["start"])/max(1,shot["proxy_samples"][1]-shot["proxy_samples"][0]-1)))
+                regions.append(dict(frame=frame,x=x,y=y,w=round(r-x,4),h=round(b-y,4),role=role))
         shot["text_regions"] = regions
-        shot["has_wide_text"] = bool(regions)
+        shot["has_wide_text"] = any(region["role"]=="title_card" for region in regions)
+        shot["force_blur_fit"] = shot["has_wide_text"]

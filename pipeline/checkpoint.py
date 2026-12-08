@@ -9,6 +9,8 @@ from time import perf_counter, time_ns
 from .media import read, save
 from .schemas import VERSION
 
+ENGINE_REVISION = "v6.2-scene-graph"
+
 
 class ShotJournal:
     def __init__(self,path):
@@ -55,7 +57,8 @@ class Checkpoint:
         self.manifest = self.root/"manifest.json"
         stat = source.stat()
         fingerprint = dict(source=str(source),size=stat.st_size,mtime_ns=stat.st_mtime_ns,
-                           start=start,duration=duration,pipeline_version=VERSION,settings=settings or {})
+                           start=start,duration=duration,pipeline_version=VERSION,
+                           engine=ENGINE_REVISION,settings=settings or {})
         previous = read(self.manifest) if self.manifest.is_file() else {}
         if resume and previous.get("fingerprint")==fingerprint:
             self.state = previous

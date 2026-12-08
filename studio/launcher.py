@@ -38,6 +38,10 @@ def launch(path, *, verify=False):
         def check():
             deadline=monotonic()+25
             try:
+                if callable(verify):
+                    verify(window)
+                    result[:] = [True]
+                    return
                 while monotonic()<deadline:
                     try:
                         if window.evaluate_js("""(() => {

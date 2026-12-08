@@ -1,0 +1,183 @@
+================================================================================
+SPECIFICATION 01: SINGLE-PASS NVDEC, FRAME-ACCURATE SEEKING & ZERO-COPY RENDER
+================================================================================
+Target Modules:
+  - pipeline/shots.py
+  - pipeline/analyze.py
+  - pipeline/render.py
+  - pipeline/geometry.py
+  - pipeline/media.py
+  - studio/server.py
+
+--------------------------------------------------------------------------------
+1. PROBLEM STATEMENT & OBSERVED BOTTLENECKS
+--------------------------------------------------------------------------------
+Observed in work/test_15m/run_report_v5.json (120s / 3,600 frames of 1080p30):
+  1. Rendering takes 137.322s (~26.2 fps, slower than realtime) on an RTX 4070.
+     Why: In pipeline/render.py (lines 241-291), every frame is decoded on CPU
+     via cv2.VideoCapture, cropped and Lanczos-resized on CPU via
+     geometry.compose(), sharpened on CPU, and piped as uncompressed bgr24
+     (6.22 MB/frame = 22.4 GB for 120s; ~1.0 TB for a 90-min film) over stdin
+     to FFmpeg, which runs CPU `scale=out_color_matrix=bt709,format=yuv420p`
+     before uploading back to GPU for h264_nvenc.
+     Meanwhile, `_fast_render()` (render.py:151) is unreachable for v5 because
+     of `if plan.get("version", 1) < 5` (line 233).
+  2. Triple Full-Video Decode:
+     - shots.py decodes the entire source to write 48x27 shots.rgb (22.743s).
+     - analyze.py decodes the entire source again to encode proxy.mp4 + mix.wav
+       (21.249s).
+     - studio/server.py decodes the entire source a third time to encode
+       edit_proxy.mp4 + waveform.json.
+  3. Frame-Inaccurate OpenCV Seeking:
+     - intelligence.py, point_tracker.py, render.py, and studio/server.py use
+       `cv2.VideoCapture.set(cv2.CAP_PROP_POS_FRAMES, idx)`. On B-frame/long-GOP
+       MP4/MKV streams, OpenCV seeking is frequently off by 1-5 frames or
+       re-decodes from the prior IDR keyframe on every seek.
+  4. Hard VFR Failure & Rigid Cropdetect:
+     - shots.py:17 raises ValueError when `avg_frame_rate != r_frame_rate`.
+     - shots.py:31-45 samples only 3 offsets (0.1, 0.5, 0.85) and enforces
+       symmetric letterboxing (`abs(sh-ch-2*y) < sh*0.04`), failing on
+       pillarboxed 4:3, asymmetric mattes, or mixed-aspect (IMAX) films.
+
+--------------------------------------------------------------------------------
+2. TECHNICAL DESIGN & IMPLEMENTATION PLAN
+--------------------------------------------------------------------------------
+
+2.1 SINGLE-PASS NVDEC PRE-INGESTION PIPELINE (shots.py + analyze.py + studio)
+Goal: Decode the source video ONCE for both shot detection and analysis/Studio
+proxies, cutting pre-processing decode I/O by >2x.
+
+Design:
+  a) Implement a unified `ingest_proxies(source, start, duration, work_dir, ...)`
+     in a new module `pipeline/ingest.py` (called by shots.py / cli.py):
+     - Use a single FFmpeg NVDEC command with a `split` filtergraph to emit
+       simultaneously in one hardware decode pass:
+       1. Raw `48x27` RGB24 stream to pipe or `shots.rgb` (for TransNetV2).
+       2. Persistent `edit_proxy.mp4` (<= 1280x720, NVENC CQ 21, `-g 15`,
+          `-bf 0`, with AAC audio) directly into `work/<video_name>/` so
+          `studio/server.py` skips re-encoding `edit_proxy.mp4` completely!
+       3. Analysis audio `mix_44k.wav` / `mix_16k.wav` (`pcm_s16le`) in one pass.
+     - For `analyze.py`: instead of encoding a separate 25fps `proxy.mp4`, either:
+       - Emit a lightweight 25fps `analysis_proxy.mp4` (`640x360`, `-g 25`,
+         `-bf 0`, NVENC `-preset p1`) in the SAME FFmpeg `split` graph, OR
+       - Read directly from `edit_proxy.mp4` if native FPS analysis is enabled
+         (see Spec 02). Keeping `split` in one FFmpeg graph adds <10% NVENC
+         overhead while saving a full 22s+ NVDEC pass per 2 minutes (~16 min
+         saved on a 90-minute feature film!).
+  b) VFR Normalization (fixing shots.py:17):
+     - Probe packet timestamps via `ffprobe` or `pyav`. If `avg_frame_rate !=
+       r_frame_rate` or packet DTS delta variance > 1e-3:
+       - Either normalize to exact CFR target (`min(60, round(avg_fps))` or
+         24/30fps) via `-fps_mode cfr` during the single ingest pass and record
+         `vfr_normalized: true, source_fps_raw, working_fps` in the project
+         manifest, OR build an explicit PTS-to-frame index table (`frame_pts.npy`).
+     - Never crash with `ValueError("Variable frame rate...")`.
+
+2.2 PER-SHOT DYNAMIC LETTERBOX & PILLARBOX DETECTION (shots.py)
+Replace the 3-sample global `cropdetect` with a two-tier detector:
+  - Tier 1 (Fast Border Scan): Compute per-frame top/bottom/left/right black-bar
+    margins directly from the decoded `48x27` (or a dedicated `160x90` tap in
+    the single-pass FFmpeg graph) luma plane, OR run `cropdetect=24:2:0` across
+    the full proxy stream in-memory during ingest.
+  - Tier 2 (Per-Shot Aspect Classification):
+    - Group consecutive frames into shot active rectangles `(active_x, active_y,
+      active_w, active_h)` (even-aligned).
+    - Support BOTH horizontal letterboxing (2.39:1 / 1.85:1 inside 16:9) AND
+      vertical pillarboxing (4:3 / 1.37:1 inside 16:9), plus mixed-aspect films
+      where a shot switches between 2.39:1 and 16:9.
+    - Store global default `(active_x, active_y, active_w, active_h)` on the
+      plan AND optional per-shot overrides `shot["active_rect"]` when a shot's
+      active rectangle differs by >3% from the film median.
+
+2.3 FRAME-ACCURATE RANDOM-ACCESS DECODING (pipeline/video_io.py)
+Replace all ad-hoc `cv2.VideoCapture.set(CAP_PROP_POS_FRAMES, ...)` calls for
+seeking with a dedicated `FrameReader` utility using `PyAV` (`av` wheel) or
+indexed `Decord` / `PyNvVideoCodec`:
+  - Sequential reading: `PyAV` packet-level decoding with keyframe-index seek
+    (`container.seek(target_pts, stream=video_stream)` followed by exact decode
+    until `frame.pts >= target_pts`).
+  - Cache open `FrameReader` handles cleanly per worker thread with LRU frame
+    cache (e.g., 64 frames) for `studio/server.py` `/api/program/{id}/{frame}`
+    and `point_tracker.py` `decode()`.
+  - Keep `cv2.VideoCapture` only as a fallback if `av` is unavailable, or add
+    `av>=13.0.0` to `requirements.txt`.
+
+2.4 ZERO-COPY GPU RENDERER (pipeline/render.py & pipeline/geometry.py)
+Target: >= 200 fps (1080p -> 1080x1920 H.264 NVENC) on RTX 4070 (~6-8x faster
+than current 26.2 fps).
+
+Implement a tiered GPU rendering backend with automatic verification parity:
+
+  Option A (Primary - Pure CUDA Tensor Pipeline + NVDEC/NVENC):
+  - Dependencies: `PyNvVideoCodec` (NVIDIA official Python NVDEC/NVENC SDK with
+    DLPack zero-copy PyTorch tensor support) OR FFmpeg NVDEC raw NV12 pipe ->
+    PyTorch CUDA (`torch.cuda`) -> FFmpeg NVENC / `PyNvVideoCodec` encoder.
+  - Even without `PyNvVideoCodec`, a **GPU-Batch PyTorch + FFmpeg NVDEC/NVENC**
+    pipeline eliminates CPU resize, CPU sharpen, and CPU colorspace conversion:
+    1. Decode contiguous spans of source frames via FFmpeg `-hwaccel cuda` (or
+       `PyNvVideoCodec.SimpleDecoder` directly into CUDA DLPack tensors, zero
+       host roundtrip!).
+    2. On GPU (`torch.cuda`, FP16/BF16 compute with FP32 coordinates):
+       - Convert NV12/YUV420 -> linear/BT.709 RGB directly on GPU via exact
+         ITU-R BT.709 matrix (preserving exact parity with `compose()`).
+       - For `crop` & `split_stack`: compute exact per-frame crop boxes via
+         `geometry.framing_boxes` and execute **anti-aliased Lanczos-3 /
+         bicubic resampling (`grid_sample` or custom 2-pass separable CUDA
+         Lanczos-3 kernel via `torch` / `triton` / `cupy`)** in batches of 16-32
+         frames directly to `(1080, 1920)`!
+       - For `blur_fit`: compute GPU separable Gaussian blur on downsampled
+         background + high-quality foreground overlay in one GPU kernel pass.
+       - For `sharpen_zoom`: run 3x3 binomial luma unsharp mask directly on the
+         GPU luma plane (`Y` channel) without BGR<->Gray conversions.
+       - Convert output RGB -> NV12 (BT.709 limited range for mezzanine/high,
+         or GBRP full range for lossless) on GPU.
+    3. Encode on GPU:
+       - Feed GPU NV12 tensor directly into `PyNvVideoCodec` NVENC encoder
+         (zero PCIe copy back to CPU!) OR pipe compact NV12 (`1.5 bytes/px` vs
+         `3 bytes/px` bgr24 — 50% less pipe bandwidth and zero CPU `yuv420p`
+         conversion in FFmpeg!) to `h264_nvenc`, keeping exact `-forced-idr 1`,
+         `-/force_key_frames`, BT.709 VUI/SPS flags (`colour_primaries=1:
+         transfer_characteristics=1:matrix_coefficients=1`).
+  - Option B (Hybrid Fast-Path for Static/Linear Shots):
+    - Fix the dead `_fast_render()` path or replace it with a batched **FFmpeg
+      CUDA filtergraph** (`hwupload_cuda` / `-hwaccel cuda`, `scale_cuda`,
+      `crop` / `libplacebo`) for purely static shots (`interpolation == "static"`
+      and no `sharpen_zoom`), OR keep all shots on the unified Option A
+      `PyNvVideoCodec` + CUDA path so cut boundaries have zero codec/VBV
+      stitching seams and exact IDR frame placement (`frames[e["start"]]["key_frame"] == 1`).
+    - Unified Option A (GPU decode -> GPU compose -> GPU encode in one continuous
+      stream with forced IDR at cut frames) is strongly preferred because it
+      guarantees seamless GOP/VBV behavior, identical pixel math across all
+      modes (`crop`, `blur_fit`, `split_stack`, `moving_zoom`, `sharpen_zoom`),
+      and avoids per-shot FFmpeg process spawn overhead!
+
+2.5 CANONICAL PREVIEW PARITY
+  - Extract a shared `FrameComposer` interface so `geometry.compose()` (used by
+    Studio `/api/program/{id}/{frame}` and `tests/verify_v5.py`) and the GPU
+    renderer share identical coordinate math, crop rounding (`box_rect`), BT.709
+    matrix coefficients, and Lanczos kernel behavior within <= 1.5 MAE
+    (well below verify_v5.py's `< 8` threshold, targeting `< 2.0` MAE).
+
+--------------------------------------------------------------------------------
+3. ACCEPTANCE CRITERIA & VERIFICATION GATE
+--------------------------------------------------------------------------------
+1. Single-Pass Ingest:
+   - Running `cli.py --analyze-only` on `input/test_15m.mp4 --start 0 --duration 120`
+     decodes the source video at most ONCE for shot detection + proxies, and
+     auto-populates `edit_proxy.mp4` so Studio opens immediately with `media.proxy == "ready"`.
+   - Test with a synthetic VFR MP4 (variable packet durations via ffmpeg) and
+     a 4:3 pillarboxed + 2.39:1 mixed-aspect test clip: both succeed without
+     ValueError and emit accurate `active_rect`.
+2. Zero-Copy GPU Renderer:
+   - `rendering` time on the 3,600-frame (120s) 1080p30 benchmark drops from
+     137.322s (26.2 fps) to <= 18.0s (>= 200 fps) for `mezzanine` preset.
+   - `tests/verify_v5.py` export gates ALL PASS:
+     * Exact 3,600 frames, exact `fps`, Rec.709 `bt709` tags.
+     * Every entry start frame is an IDR keyframe (`key_frame == 1`).
+     * `audio_packets_identical` & `audio_end_offset_ms <= 1 audio frame`.
+     * `max_cut_thumbnail_mae < 3.0` against CPU `geometry.compose()`.
+   - Peak GPU VRAM during render remains <= 4,000 MiB.
+3. Frame-Accurate Seeking:
+   - Add a unit test verifying `FrameReader` returns bit-exact (MAE == 0)
+     frames under random reverse/forward seeks on an open-GOP H.264 B-frame MP4.
+================================================================================

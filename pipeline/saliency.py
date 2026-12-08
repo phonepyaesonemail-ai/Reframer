@@ -4,44 +4,40 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 
 
-def foreground(previous, current):
-    points = cv2.goodFeaturesToTrack(previous, 160, .012, 6)
-    if points is None or len(points) < 8:
-        return np.zeros(current.shape, np.float32), 0.
-    moved, good, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None)
-    if moved is None or good is None:
-        return np.zeros(current.shape, np.float32), 0.
-    good = good.ravel().astype(bool)
-    if good.sum() < 8:
-        return np.zeros(current.shape, np.float32), 0.
-    transform, inliers = cv2.findHomography(points[good],moved[good],cv2.RANSAC,2.)
-    if transform is None or inliers is None or float(inliers.mean()) < .42:
-        return np.zeros(current.shape, np.float32), 0.
-    size = current.shape[::-1]
-    aligned = cv2.warpPerspective(previous, transform, size, borderMode=cv2.BORDER_REPLICATE)
-    valid = cv2.warpPerspective(np.ones(previous.shape,np.uint8), transform, size)
-    residual = cv2.GaussianBlur(cv2.absdiff(aligned, current).astype(np.float32), (5,5), 0)
-    residual = np.maximum(residual-np.percentile(residual, 65), 0)*valid
-    predicted = cv2.perspectiveTransform(points[good],transform)
-    displacement = np.linalg.norm((moved[good]-predicted).reshape(-1,2),axis=1)
-    flow = np.zeros(current.shape,np.float32)
-    for (x,y), distance in zip(moved[good].reshape(-1,2),displacement):
-        if np.isfinite(distance) and 2 < distance < 85:
-            cv2.circle(flow,(round(x),round(y)),9,float(min(32,distance)),thickness=-1)
-    residual += cv2.GaussianBlur(flow,(17,17),0)*valid
-    return residual, float(inliers.mean())
+def foreground(previous,current,detector=None):
+    detector = detector or cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    flow = detector.calc(current,previous,None)
+    y,x = np.mgrid[:current.shape[0],:current.shape[1]].astype(np.float32)
+    grid = np.stack([x,y],axis=-1)
+    step = max(3,current.shape[1]//32)
+    points = grid[step//2::step,step//2::step].reshape(-1,2)
+    vectors = flow[step//2::step,step//2::step].reshape(-1,2)
+    affine,inliers = cv2.estimateAffinePartial2D(points,points+vectors,method=cv2.RANSAC,
+                                                ransacReprojThreshold=1.5)
+    quality = float(inliers.mean()) if inliers is not None else 0.
+    if affine is None or quality<.35:
+        camera = grid+np.median(vectors,axis=0)
+    else:
+        camera = grid@affine[:,:2].T+affine[:,2]
+    residual = np.linalg.norm(flow-(camera-grid),axis=2).astype(np.float32)
+    warped = cv2.remap(previous,camera.astype(np.float32),None,cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_REPLICATE)
+    color = cv2.absdiff(current,warped).astype(np.float32)
+    residual = np.maximum(residual-np.percentile(residual,45),0)*2 + np.maximum(color-4,0)*.23
+    return cv2.GaussianBlur(residual,(5,5),0),quality
 
 
 def saliency(shot, frames):
     profiles, scores = [], []
     previous = None
+    detector = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     for sample, image in frames:
         gray = cv2.cvtColor(cv2.resize(image, (320,180), interpolation=cv2.INTER_AREA),
                             cv2.COLOR_BGR2GRAY)
         gradients = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0),
                                   cv2.Sobel(gray, cv2.CV_32F, 0, 1))
         smooth = cv2.GaussianBlur(gradients, (13,13), 0)
-        residual, inliers = foreground(previous, gray) if previous is not None else (
+        residual, inliers = foreground(previous,gray,detector) if previous is not None else (
             np.zeros(gray.shape,np.float32), 0.)
         previous = gray
         motion = np.maximum(residual-2., 0)
@@ -56,9 +52,12 @@ def saliency(shot, frames):
             w,h = max(2,round(d["w"]*160)),max(2,round(d["h"]*90))
             box = np.s_[max(0,y-h):min(180,y+h),max(0,x-w):min(320,x+w)]
             if motion[box].size:
+                if d.get("is_ots_occluder"):
+                    visual[box] *= .3
+                    continue
                 foreground_rank = d.get("depth_foreground_score",.25)
                 visual[box] += d["confidence"]*(.15+foreground_rank)*(
-                    .25+min(2.,float(motion[box].mean())/12))
+                    .25+min(2.,float(motion[box].mean())/12))*(1+d.get("mask_area",0.))
         h = gaussian_filter1d(visual.mean(axis=0).reshape(80,4).mean(axis=1), 1.35)
         h /= max(1e-6,float(h.sum()))
         peaks, _ = find_peaks(np.r_[0., h, 0.], distance=7, prominence=.002)

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { AudioLines, ChevronLeft, ChevronRight, Crosshair, Pause, Play, Repeat, Route, ScanFace, Volume2, VolumeX } from 'lucide-react'
-import { api, projectUrl, timecode, transforms } from './model'
+import { api, projectUrl, resolvePanelFrame, timecode, transforms } from './model'
 import type { Track } from './model'
 import { current, go, tick, useStudio } from './store'
 import SourceCanvas, { drawSource } from './SourceCanvas'
@@ -8,6 +8,8 @@ import { drawProgram } from './ProgramCanvas'
 
 export default function MonitorStage() {
   const video=useRef<HTMLVideoElement>(null),source=useRef<HTMLCanvasElement>(null),program=useRef<HTMLCanvasElement>(null)
+  const second=useRef<HTMLVideoElement>(null),sound=useRef<HTMLAudioElement>(null)
+  const cross=useStudio(s=>current(s)?.split_kind==='cross_shot')
   const project=useStudio(s=>s.project),media=useStudio(s=>s.media)
   const origin=media?.frame_origin??0
   const seek=useStudio(s=>s.seek),playing=useStudio(s=>s.playing),loop=useStudio(s=>s.loop)
@@ -38,19 +40,23 @@ export default function MonitorStage() {
   },[playing,entryId,project,frame,committed,saving,sharpening])
   useEffect(()=>{
     const v=video.current
-    if(v){v.playbackRate=speed;v.volume=volume;v.muted=muted}
-  },[speed,volume,muted,media?.proxy])
+    if(v){v.playbackRate=speed;v.volume=volume;v.muted=cross||muted}
+    if(sound.current){sound.current.volume=volume;sound.current.muted=muted;sound.current.playbackRate=speed}
+  },[speed,volume,muted,media?.proxy,cross])
   useEffect(()=>{
-    const v=video.current
+    const v=cross?sound.current:video.current
     if(!v||!project||!seek)return
     requested.current=seek.frame
     if(v.readyState>0)v.currentTime=(seek.frame-origin+.2)/project.fps
-  },[seek,project,media?.proxy,origin])
+  },[seek,project,media?.proxy,origin,cross])
   useEffect(()=>{
-    if(!video.current)return
-    if(playing && media?.proxy==='ready')void video.current.play().catch(()=>useStudio.setState({playing:false}))
-    else video.current.pause()
-  },[playing,media?.proxy])
+    const master=cross?sound.current:video.current
+    if(!master||!project)return
+    const position=(useStudio.getState().frame-origin+.25)/project.fps
+    if(Math.abs(master.currentTime-position)>.08)master.currentTime=position
+    if(playing && media?.proxy==='ready')void master.play().catch(()=>useStudio.setState({playing:false}))
+    else master.pause()
+  },[playing,media?.proxy,cross,project,origin])
   useEffect(()=>{
     if(!project)return
     let id=0,lastKey='',loopShot:number|undefined,dirty=true
@@ -63,32 +69,54 @@ export default function MonitorStage() {
       const v=video.current,a=source.current,b=program.current
       if(!v||!a||!b)return
       const s=useStudio.getState()
-      if(!v.seeking && requested.current!==undefined && Math.abs(v.currentTime*project.fps+origin-requested.current)<.75)
+      const master=sound.current??v
+      if(!master.seeking && requested.current!==undefined && Math.abs(master.currentTime*project.fps+origin-requested.current)<.75)
         requested.current=undefined
       if(!s.playing||!s.loop)loopShot=undefined
       if(s.playing && s.loop && loopShot===undefined)loopShot=s.selected
-      if(!v.seeking && !v.paused && requested.current===undefined){
-        const active=origin+Math.floor(v.currentTime*project.fps + .0001)
+      if(!master.seeking && !master.paused && requested.current===undefined){
+        const active=origin+Math.floor(master.currentTime*project.fps + .0001)
         const e=s.entries.find(e=>e.id===loopShot)
         if(e && active>e.end)go(e.start)
         else tick(active)
       }
       const state=useStudio.getState()
+      const entry=current(state)
+      if(entry?.split_kind==='cross_shot'){
+        for(const [key,decoder] of [['top_panel',v],['bottom_panel',second.current]] as const){
+          if(!decoder||decoder.readyState<1)continue
+          const now=resolvePanelFrame(entry,key,state.frame),pos=(now-origin+.25)/project.fps
+          const next=Math.min(entry.end,state.frame+6)
+          const slope=(resolvePanelFrame(entry,key,next)-now)/Math.max(1,next-state.frame)
+          if(!decoder.seeking && Math.abs(decoder.currentTime-pos)>(state.playing&&slope>0?.075:.45/project.fps))decoder.currentTime=pos
+          if(state.playing&&slope>0){
+            decoder.playbackRate=Math.max(.0625,Math.min(16,state.speed*slope))
+            if(decoder.paused)void decoder.play().catch(()=>{})
+          }else decoder.pause()
+        }
+      }
       const token=`${v.currentTime}:${v.readyState}:${state.frame}`
       if(!dirty && token===lastKey)return
       dirty=false;lastKey=token
-      const entry=current(state),points=entry?transforms(entry,state.frame):[]
+      const points=entry?transforms(entry,state.frame):[]
       if(state.draft?.id===entry?.id && state.draft)points[state.draft.index]=state.draft.point
-      drawSource(a,v,project.plan,entry,points,overlay?tracks:[],state.frame,state.boxIndex)
+      const overlayEntry=state.hoverEntry??entry
+      drawSource(a,entry?.split_kind==='cross_shot'&&state.boxIndex===1&&second.current?second.current:v,project.plan,overlayEntry,state.hoverEntry?transforms(state.hoverEntry,state.frame):points,overlay?tracks:[],state.frame,state.boxIndex)
       const native=!state.playing&&!state.draft&&state.saving==='Saved'&&still?.frame===state.frame&&
         still.rev===state.committed&&still.project===project.id?still.image:undefined
-      drawProgram(b,v,project.plan,entry,points,state.safe,native)
+      drawProgram(b,v,project.plan,entry,points,state.safe,native,second.current??undefined)
     }
     repaint()
     return()=>{cancelAnimationFrame(id);sub();observer.disconnect()}
   },[project,tracks,overlay,still,origin])
   if(!project)return null
   return <section className="monitor-panel">
+    {cross&&media?.proxy==='ready'&&<>
+      <video ref={second} className="decode-video" muted playsInline preload="auto" src={project.proxy_url}/>
+      <audio ref={sound} preload="auto" src={project.proxy_url} onLoadedMetadata={event=>{
+        event.currentTarget.currentTime=(useStudio.getState().frame-origin+.25)/project.fps
+      }} onSeeked={()=>{requested.current=undefined}}/>
+    </>}
     <video ref={video} className="decode-video" hidden={false} playsInline preload="auto"
       src={media?.proxy==='ready'?project.proxy_url:undefined}
       onLoadedMetadata={()=>{if(video.current)video.current.currentTime=(useStudio.getState().frame-origin+.2)/project.fps}}

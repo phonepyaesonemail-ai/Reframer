@@ -1,0 +1,226 @@
+================================================================================
+SPECIFICATION 03: CINEMATOGRAPHY OPTIMIZER & GATED VLM DIRECTOR 2.0
+================================================================================
+Target Modules:
+  - pipeline/planner.py
+  - pipeline/director.py
+  - pipeline/subjects.py
+  - pipeline/point_tracker.py
+  - pipeline/qc.py
+
+--------------------------------------------------------------------------------
+1. PROBLEM STATEMENT & OBSERVED V5 LIMITATIONS
+--------------------------------------------------------------------------------
+From inspection of pipeline/planner.py, pipeline/director.py, and
+work/test_15m/run_report_v5.json:
+  1. Zero Virtual Speaker Cuts Fired in 120s Benchmark:
+     - `run_report_v5.json` shows `shots: 38, entries: 38`. Not a single
+       shot was virtually cut between two speakers!
+     - Why: `virtual_boundaries()` (planner.py:68-95) requires ALL of:
+       (a) a strict monotonic >= 20-sample (0.8s) run where the challenger
+       strictly wins every single frame (`sample != last+1` resets it!), AND
+       (b) an exact `vocal_intervals` pause >= 0.16s within +/- 0.38s of the
+       switch point. Rapid overlapping dialogue, slight ASD dip for 1 frame,
+       or missing silence gap prevents cutting altogether.
+  2. Arbitrary Vertical Framing & Face-Only Occupancy:
+     - `solve_entry()` sets `aim[:,1] = anchor[:,1] + 0.13/zoom` regardless of
+       shot scale (ECU vs CU vs Medium vs Full Body).
+     - `occupancy()` checks only the face bbox (or object bbox), ignoring
+       upper-body/shoulders clipping and Rule-of-Thirds eye placement.
+     - `solve_path()` solves an L1 LP at `~5.5 Hz` (`dense_frames`) with linear
+       interpolation, producing velocity corners and requiring post-hoc
+       `qc.py` `repair=True` patches when frames between samples clip.
+  3. Two-Shot Blindness & Missing Split-Stack Draft Policy:
+     - When two speakers are both visible (`sep <= 0.65 * crop_w`), the solver
+       tracks only one face (often cutting half the second speaker's face off
+       at the edge) instead of framing a balanced two-shot midpoint!
+     - When two speakers are separated (`> 45%` width) and talking rapidly,
+       instead of either Viterbi shot-reverse-shot cutting OR offering a Studio
+       `needs_review: true` draft suggestion, it picks one static speaker or
+       blur_fit without flagging `WIDE_TWO_SHOT`.
+  4. VLM Director Takes 94.2s & VLM Critique Applied 0/6 Fixes:
+     - `vlm_director` invokes Qwen3-VL-8B on ALL 38 shots sequentially (2.48s/shot),
+       even unambiguous 1-person close-ups.
+     - `cli.py` launches and tears down `llama-server.exe` TWICE per run
+       (once for `direct()`, once for `critique()`), with `--flash-attn off`.
+     - `contact_sheet()` squeezes 5 frames into 280x157 px thumbnails where
+       small faces and eye-lines are blurry.
+     - `critique()` asks Qwen3-VL-8B to regress continuous floats (`target_x`,
+       `zoom`) from tiny thumbnails, resulting in `applied: 0, rejected: 4`!
+
+--------------------------------------------------------------------------------
+2. MATHEMATICAL & ALGORITHMIC DESIGN: CINEMATOGRAPHY SOLVER 2.0
+--------------------------------------------------------------------------------
+
+2.1 VITERBI / HIDDEN MARKOV SPEAKER-CUT PLANNER (replacing virtual_boundaries)
+Model shot-internal framing across frames `t = 0..T-1` as a discrete-state
+Dynamic Programming (Viterbi) sequence optimization over candidate states
+`S = {track_1, ..., track_K, TWO_SHOT_MID, BLUR_FIT}`:
+
+  State Emission Utility `U(s, t)` per frame `t`:
+    - For single speaker track `k`:
+      `U(k, t) = w_asd * clip(asd_k(t) - 0.45, -0.3, 0.55)
+               + w_diar * I[audio_speaker(t) == bound_speaker(k)]
+               + w_vis * focus_weight_k(t)
+               + w_lead * I[k == scene_lead]`
+    - For `TWO_SHOT_MID` (valid when 2 active tracks `j, k` satisfy
+      `|x_j(t) - x_k(t)| + 0.5*(w_j + w_k) <= 0.85 * crop_w_norm`):
+      `U(TWO_SHOT, t) = 0.5*(U(j, t) + U(k, t)) + bonus_both_talking`
+      (Naturally prefers framing BOTH speakers together instead of cutting
+      back and forth when they fit inside one 9:16 crop!)
+    - For `BLUR_FIT` (fallback when max subject score < threshold or wide text).
+
+  Transition Cost `C(s_{t-1} -> s_t)`:
+    - `C(s -> s) = 0`
+    - `C(s_a -> s_b) = C_base - bonus_pause(t) - bonus_clause(t) + penalty_min_hold`
+      * `bonus_pause(t)`: high reward if `t` falls inside a Silero VAD silence
+        or clause punctuation boundary from Whisper!
+      * Hard constraint: minimum sub-shot hold `>= max(0.85s, style.hold * 0.8)`
+        frames before allowing another state switch (enforced directly in the
+        Viterbi state space `(state, age_frames)` or post-DP segment merge).
+  - Why this beats greedy 20-frame hysteresis:
+    1. Survives 1-2 frame ASD dropouts or brief laughter/backchannels without
+       resetting the switch timer.
+    2. Cuts cleanly on pauses when available, OR cuts at optimal turn-taking
+       onset even during overlapping banter when the accumulated emission lead
+       overcomes `C_base`.
+    3. Automatically chooses `TWO_SHOT_MID` when both speakers fit in 9:16!
+
+2.2 SHOT-SCALE-AWARE FRAMING & RULE-OF-THIRDS TARGETS (pipeline/planner.py)
+Replace the fixed `aim[:,1] = anchor[:,1] + 0.13/zoom` with cinematic
+shot-scale framing rules derived from `subject_height` (face + torso):
+
+  Let `h_face` be normalized face height and `h_body` be normalized person height
+  (from `yolo11n-seg` / `yolo11n-pose`, falling back to `3.2 * h_face` if body
+  box is unavailable). Define `crop_h = 1 / zoom`:
+
+  - ECU / Close-Up (`h_face >= 0.28`):
+    * Place `eye_y` at `crop_top + 0.36 * crop_h` -> `aim_y = eye_y + 0.14 / zoom`.
+    * Ensure chin and top of hair have >= `0.06 * crop_h` margin if possible.
+  - Medium Close-Up / Medium Shot (`0.11 <= h_face < 0.28`):
+    * Place `eye_y` at `crop_top + 0.28 * crop_h` -> `aim_y = eye_y + 0.22 / zoom`.
+    * Frames head + shoulders + upper torso cleanly (Rule of Thirds!).
+  - Medium Wide / Full Shot (`h_face < 0.11` or `h_body >= 0.45`):
+    * Anchor vertically between `eye_y + 0.26 / zoom` and `body_center_y`,
+      clamped so the top of the head (`eye_y - 0.55 * h_face`) stays >= `0.08 * crop_h`
+      below crop top AND feet/waist stay inside frame.
+  - Horizontal Gaze Lead & Edge Margin:
+    * Scale gaze lead smoothly by `shot_scale` (stronger lead room in MS/WS,
+      gentler in ECU so nose/ear never clip the crop border).
+    * **Body-Safe Constraint**: In `solve_path()`, bound `x` using BOTH
+      face bbox (strict hard margin >= 10% of `crop_w`) AND shoulder/torso
+      keypoints (`min(shoulder_l, face_left)` .. `max(shoulder_r, face_right)`
+      soft margin) so half-face or awkward shoulder slicing is penalized!
+
+2.3 NATIVE-RATE CONVEX CAMERA PATH & DEADZONE HINGE OPTIMIZER
+Upgrade `camera_path()` / `solve_path()`:
+  - Solve at **native frame resolution** (or `min(fps, 15 Hz)` downsampled by at
+    most 2x for long >10s shots, NOT 5.5 Hz!) using **Clarabel / OSQP** (QP) or
+    existing **HiGHS LP** with slack variables:
+    * **True Deadzone Hinge Loss**: Inside a deadzone `[center_x - dz, center_x + dz]`
+      (where `dz = 0.22 * crop_w`), position error cost is `0`! Outside the
+      deadzone, L1/Huber penalty pulls the camera smoothly to keep the subject
+      comfortably framed. This unifies static-lock and smooth-follow in ONE
+      exact convex optimization problem without discontinuous `if np.all(... <= h*0.30)`
+      branching!
+    * **Hard Velocity & Acceleration Caps**: Cap pan velocity (`<= style.pan`)
+      AND pan acceleration (`<= style.accel`, e.g., `0.45 crop_widths/s^2`) so
+      pans start and stop with natural film-dolly ease-in/ease-out!
+    * **Path Compression (RDP Keyframe Simplification)**: After solving the
+      dense smooth trajectory `path[0..N-1]`, simplify into compact keyframes
+      via Ramer-Douglas-Peucker with tolerance `eps = 1e-3` (1px at 1080p) so
+      static holds emit 0 keyframes, linear pans emit 2 keyframes, and curved
+      pans emit minimal smooth keyframes.
+    * **Eliminate post-hoc `repair=True` hacks**: Solving on dense native-aligned
+      frames with hard body-safe bounds guarantees zero inter-sample clipping!
+
+2.4 MULTI-SUBJECT & WIDE TWO-SHOT POLICY (`WIDE_TWO_SHOT`)
+  - Restore `WIDE_TWO_SHOT` flag in `qc.py`: detect when >= 2 active speaking
+    or high-rank faces are separated by `> 0.45 * width` and rapid turn-taking
+    prevents clean Viterbi cutting (or both speak simultaneously).
+  - Behavior:
+    * Compute `best_framing_x` (higher ASD/diarization speaker) as safe `crop`
+      fallback (or `blur_fit` if action/text demands), set `needs_review: true`,
+      `flag_reason: "WIDE_TWO_SHOT"`, AND attach a **non-destructive Studio
+      suggestion metadata** (`suggested_split_stack: {top_box, bottom_box}`)
+      so a Studio operator can apply Split-Stack with a single click (`4` or
+      Accept Suggestion) while preserving the strict rule that automatic
+      renders never emit unauthorized `split_stack`!
+
+--------------------------------------------------------------------------------
+3. VLM DIRECTOR 2.0: CONFIDENCE-GATED + VISUAL CANDIDATE SELECTION
+--------------------------------------------------------------------------------
+
+3.1 PERSISTENT SINGLE-LIFETIME SERVER & RUNTIME SPEEDUP
+  - In `cli.py` / `director.py`: Start `llama-server.exe` ONCE if needed, run
+    both `direct()` (on gated shots) and `critique()` (on flagged shots) in
+    the same server lifetime, then terminate cleanly. Eliminates double model
+    load (~10-15s saved per run).
+  - Benchmark `--flash-attn on` vs `off` (and `--parallel 2` if VRAM permits
+    under 9.5 GiB) on RTX 4070; keep safe fallback to `off` if llama.cpp
+    logs CUDA error.
+  - Use a shared constant system prompt prefix so `llama-server` KV-cache
+    prefix caching reuses the prompt tokens across all shots!
+
+3.2 UNCERTAINTY-GATED ROUTING (60-75% FEWER VLM CALLS)
+Do NOT call the 8B VLM on unambiguous shots! Bypass VLM and synthesize
+deterministic `direction` (`source: "deterministic_cascade"`) when ALL hold:
+  1. Exactly 1 candidate face track (or 1 dominant face with rank > 2.0x any
+     runner-up) AND `median(asd_score) >= 0.72` (or single clear face in a
+     quiet reaction shot with `sharpness_score >= 0.55` and `h >= 0.14`).
+  2. `not shot["has_wide_text"]` (or text role is only `BOTTOM_SUBTITLE` not
+     overlapping the face).
+  3. No `is_ots_occluder` ambiguity or rapid multi-speaker competition.
+Route to Qwen3-VL-8B ONLY when:
+  - >= 2 competing subjects with close rank/ASD scores, OR
+  - 0 faces detected (action / establishing / object / text classification), OR
+  - `has_wide_text` / `TITLE_CARD` ambiguity, OR
+  - `LOW_CONF` / `WIDE_TWO_SHOT` / `OTS` ambiguity.
+
+3.3 HIGHER-RESOLUTION ADAPTIVE CONTACT SHEET + TRANSCRIPT CONTEXT
+  - Upgrade `contact_sheet()` from 5 tiny `280x157` panels to a **2x2 or 3-panel
+    adaptive high-res grid (`480px` per panel)** showing Start / Mid / Peak-Motion
+    frames with crisp `[1] [2]` Set-of-Mark badges + color-coded speaker cue.
+  - Inject concise dialogue transcript snippet (`shot["transcript"][:160]`) and
+    `audio_speakers` summary into the VLM prompt so the VLM understands narrative
+    context (e.g., voiceover vs on-screen speaker).
+
+3.4 FIXING `critique()`: DISCRETE VISUAL CANDIDATE SELECTION (NOT FLOAT REGRESSION)
+Why v5 `critique()` applied 0/6 fixes: asking an 8B VLM to output continuous
+`target_x` in `[0, 1]` from a small preview fails `measure()` verification.
+
+Replace float regression in `critique()` with **Multiple-Choice Visual Critique**:
+  1. For each QC-flagged entry, deterministically generate **3-4 distinct
+     candidate framings** overlaid on the source frames:
+     - `[A] Current Proposed Crop`
+     - `[B] Alternative Subject / Runner-up Crop` (or Saliency Peak)
+     - `[C] Tighter / Zoom-Out Context Crop` (e.g., `zoom=1.0` centered on
+       head+torso or midpoint)
+     - `[D] Blur-Fit Full Frame`
+  2. Render a crisp 4-column comparison strip showing the actual 9:16 output
+     for `[A] [B] [C] [D]` at 180x320 each!
+  3. Ask Qwen3-VL-8B to return strict JSON:
+     `{"choice": "A"|"B"|"C"|"D", "clipped_face": bool, "reason": str}`
+  4. Apply the selected candidate if it improves QC metrics or fixes a
+     `clipped_face` error—no noisy float parsing required!
+
+--------------------------------------------------------------------------------
+4. ACCEPTANCE CRITERIA & VERIFICATION GATE
+--------------------------------------------------------------------------------
+1. On `input/test_15m.mp4 --start 0 --duration 120`:
+   - `vlm_director` + `vlm_critique` combined runtime drops from `104.2s`
+     (`94.17s + 10.01s`) to `<= 30.0s` via gating + single server lifetime.
+   - `vlm_critique` acceptance rate > 0% on genuine framing errors (verified on
+     synthetic adversarial clips where initial crop clips a speaker or misses
+     an action target).
+   - `entries` reflects real virtual cuts on multi-speaker dialogue shots
+     (verify with a 2-speaker conversation test clip: Viterbi cuts cleanly on
+     turns/pauses without <0.85s micro-cuts).
+2. Two-Shot & Headroom Verification:
+   - Synthetic two-shot test (2 faces within 0.5*crop_w): planner emits
+     `TWO_SHOT_MID` keeping both faces >= 95% covered inside the 9:16 crop.
+   - Eye-line measurement across CU/MS/WS test shots falls within
+     cinematographic target band (`0.25 .. 0.40` from top of 9:16 frame).
+3. Zero `MICRO_CUT` (`< 0.8s` virtual segment) and zero `FAST_PAN` QC flags
+   emitted by the planner.
+================================================================================

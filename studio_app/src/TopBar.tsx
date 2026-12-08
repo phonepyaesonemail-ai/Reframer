@@ -2,7 +2,7 @@ import { ArrowRight, Command, Download, FolderOpen, Redo2, Save, Undo2 } from 'l
 import { useEffect, useState } from 'react'
 import { api, styles } from './model'
 import type { Style } from './model'
-import { history, load, navigate, replan, useStudio } from './store'
+import { current,unmerge,history, load, navigate, replan, useStudio } from './store'
 import ExportDrawer from './ExportDrawer'
 
 export default function TopBar() {
@@ -20,6 +20,7 @@ export default function TopBar() {
       .catch(e=>{if(alive)setError(String(e))})
     return()=>{alive=false}
   },[projectPicker])
+  const cross=useStudio(s=>current(s)?.split_kind==='cross_shot')
   return <>
     <header className="topbar">
       <div className="brand-icon"><span/><span/><span/></div><strong>Reframer <span>Apex Cinema Studio</span></strong>
@@ -28,6 +29,7 @@ export default function TopBar() {
         <FolderOpen size={15}/> <span>Open Video</span></button>
       <span className="movie-title" title={project?.title}>{project?.title}</span>
       <span className="flex-1"/>
+      {cross&&<button onClick={unmerge}>Unmerge Shots</button>}
       {project&&<div className="style-control">
         <select aria-label="Directorial style" value={style} disabled={!!working} onChange={e=>setStyle(e.target.value as Style)}>
           {Object.entries(styles).map(([id,label])=><option value={id} key={id}>{label}</option>)}

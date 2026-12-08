@@ -3,7 +3,8 @@ import gc
 import json
 import os
 import subprocess
-from contextlib import contextmanager, nullcontext
+import sys
+from contextlib import ExitStack, contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -84,7 +85,7 @@ def run(source, options):
         import torch
         from pipeline.analyze import analyze, audio_intelligence
         from pipeline.checkpoint import Checkpoint
-        from pipeline.director import critique, direct
+        from pipeline.director import critique, direct, inference_backend
         from pipeline.ingest import ingest_proxies
         from pipeline.intelligence import inspect
         from pipeline.planner import plan as make_plan
@@ -105,7 +106,16 @@ def run(source, options):
                                 clean=options.clean_cache,
                                 settings={"director":options.director_model,"endpoint":options.director_endpoint})
         folder = checkpoint.folder
-        with gpu_samples(work):
+        with gpu_samples(work), ExitStack() as director_stack:
+            director_backend = None
+
+            def complete(messages,schema):
+                nonlocal director_backend
+                if director_backend is None:
+                    director_backend = director_stack.enter_context(inference_backend(
+                        work/"director_v6.log",options.director_endpoint,options.director_model))
+                return director_backend(messages,schema)
+
             def stage(name,step,*,artifact=None,required=()):
                 try:
                     return checkpoint.stage(timings,name,step,artifact=artifact,required=required)
@@ -119,6 +129,7 @@ def run(source, options):
             meta.update(stage("audio_intelligence",lambda:audio_intelligence(meta,folder),
                               artifact="audio_intel.json",required=[folder/"vocals.wav"] if meta["audio"] else []))
             tracks = stage("tracking_asd",lambda:analyze(meta,folder,checkpoint.journal("tracking_asd")))
+            tracks = stage("pose_focus",lambda:inspect_pose(tracks,folder,checkpoint.journal("pose_focus")))
             visual = {}
             def assess():
                 inspect(tracks,folder,visual,checkpoint)
@@ -127,10 +138,12 @@ def run(source, options):
             result = stage("visual_intelligence",assess)
             timings.update(result["timings"])
             tracks = result["tracks"]
-            tracks = stage("pose_focus",lambda:inspect_pose(tracks,folder,checkpoint.journal("pose_focus")))
-            tracks = stage("vlm_director",lambda:direct(tracks,folder,work/"director_v6.log",
-                           options.director_endpoint,options.director_model,checkpoint.journal("vlm_director")))
             tracks = stage("point_tracking",lambda:track_action(tracks,folder,checkpoint.journal("point_tracking")))
+            from pipeline.scene_graph import build_scene_graph
+            timed(timings,"scene_graph",build_scene_graph,tracks)
+            tracks = stage("vlm_director",lambda:direct(tracks,folder,work/"director_v6.log",
+                           options.director_endpoint,options.director_model,checkpoint.journal("vlm_director"),
+                           backend=complete))
             tracks = tracks_contract(tracks).model_dump(mode="json",exclude_none=True)
             save(work/"tracks_v6.json",tracks)
 
@@ -138,13 +151,19 @@ def run(source, options):
                 candidate = timed(timings,"planning",make_plan,tracks,options.style)
                 timed(timings,"qc_first_pass",audit,candidate,tracks)
                 candidate["vlm_critique"] = timed(timings,"vlm_critique",critique,candidate,tracks,folder,
-                    work/"critique_v6.log",options.director_endpoint,options.director_model)
+                    work/"director_v6.log",options.director_endpoint,options.director_model,complete)
                 return {"plan":candidate,"timings":{name:timings[name] for name in
                         ("planning","qc_first_pass","vlm_critique")}}
 
-            result = stage(f"framing_{options.style}",finish_plan)
+            framing_stage = f"framing_{options.style}"
+            result = stage(f"{framing_stage}_v62r6",finish_plan)
+            timings[framing_stage] = timings.pop(f"{framing_stage}_v62r6")
+            director_stack.close()
             timings.update(result["timings"])
             ai = plan_contract(result["plan"]).model_dump(mode="json",exclude_none=True)
+            for entry in ai["entries"]:
+                entry.setdefault("risk_note",None)
+                entry["editorial_decision"].setdefault("review_prompt",None)
             plan = ai
             if plan_path.is_file():
                 prior = read(plan_path)
@@ -178,6 +197,7 @@ def run(source, options):
                   shots=len({entry["shot_id"] for entry in plan["entries"]}),
                   entries=len(plan["entries"]), flagged_shots=len({e["shot_id"] for e in flags}),
                   flagged_entries=len(flags), timings=timings)
+    report["virtual_cuts"] = sum(entry.get("real_cut") is False for entry in plan["entries"])
     report["resumed_stages"] = checkpoint.reused if checkpoint else []
     if plan.get("version", 1) >= 2:
         report["director"] = plan.get("director_summary")
@@ -320,6 +340,9 @@ def main():
     mpl_config = Path("third_party/runtime/matplotlib")
     mpl_config.mkdir(parents=True, exist_ok=True)
     os.environ["MPLCONFIGDIR"] = str(mpl_config)
+    ort_cuda = Path("third_party/runtime/ort-gpu")
+    if (ort_cuda/"onnxruntime").is_dir():
+        sys.path.insert(0,str(ort_cuda))
     if len(sources)==1:
         run(sources[0],options)
         return

@@ -1,0 +1,126 @@
+================================================================================
+SPECIFICATION 05: SCIENTIFIC EVALUATION, PERCEPTUAL QC & BENCHMARK HARNESS
+================================================================================
+Target Modules:
+  - pipeline/qc.py
+  - pipeline/eval_metrics.py (new)
+  - tests/benchmark_v6.py (new)
+  - tests/verify_v6.py (new, evolving tests/verify_v5.py)
+
+--------------------------------------------------------------------------------
+1. PROBLEM STATEMENT: THE CIRCULAR QC LOOP IN V5
+--------------------------------------------------------------------------------
+Look at work/test_15m/qc_report.json and pipeline/qc.py:
+  - `qc_report.json` reports `crop_subject_coverage: 0.9781` alongside
+    `crop_empty_space: 0.7532`! Why can coverage be 97.8% while 75.3% of the
+    frame is empty?
+    Because `qc.py` evaluates `occupancy()` against the exact same noisy
+    bounding boxes (`subject_path()`) that `planner.py` optimized on!
+    Specifically:
+    1. If a face detector misses a speaker or locks onto a background face,
+       `qc.py` grades that mistake as `100` (`subject_coverage_ratio = 1.0`)!
+    2. `WIDE_SMALL_SUBJECT` (face height < 5.5%) still gets `coverage = 1.0`
+       even though the subject occupies < 0.5% of the crop area (`empty_space
+       = 0.9951`).
+    3. `qc.py` does NOT measure actual cinematographic quality:
+       - Eye-line vertical placement / headroom error
+       - Head/torso/chin clipping inside the rendered 9:16 frame
+       - Temporal camera jitter / acceleration spikes (jerk RMS)
+       - Cut-on-speech-pause alignment vs cutting mid-word
+       - Subtitle / chyron legibility & text clipping inside the crop
+       - Audio-visual speaker attribution accuracy on multi-speaker shots
+
+--------------------------------------------------------------------------------
+2. INDEPENDENT PERCEPTUAL & CINEMATOGRAPHIC METRICS (`pipeline/eval_metrics.py`)
+--------------------------------------------------------------------------------
+Implement an independent evaluator that inspects the **rendered 9:16 frames**
+(or cropped 1080x1920 frames) directly—rather than trusting planner input boxes:
+
+  1. Rendered-Crop Face & Pose Verification (Anti-Circularity Check):
+     - Run a **high-accuracy verifier** (e.g., `SCRFD-10G` / `YOLO11m-pose` on
+       the cropped 9:16 program view, OR evaluate against human-annotated
+       ground-truth boxes on benchmark clips):
+       * `eye_line_norm`: vertical position of eyes inside `[0, 1]` of 9:16
+         crop (target `[0.25, 0.40]` for CU/MS; flag `< 0.12` or `> 0.60`).
+       * `head_margin_top`: distance from crown of head to top border
+         (penalize `< 0.03` scalp clip).
+       * `chin_torso_clip_rate`: fraction of frames where face/shoulder
+         keypoints cross within `0.02` of left/right crop border.
+       * `subject_fill_ratio`: actual person/subject mask area / crop area
+         (distinguishes true close-ups from tiny wide-shot specks).
+
+  2. Temporal Smoothness & Cinematographic Stability:
+     - `camera_jerk_rms`: RMS of 3rd derivative of `(x(t), y(t), zoom(t))`
+       sampled at native FPS (penalizes oscillatory jitter or 5.5 Hz corners).
+     - `static_lock_ratio`: fraction of low-motion shots that stay cleanly
+       locked (`ptp(x) < 1e-4`), avoiding nauseating micro-drift.
+     - `cut_pause_alignment_ms`: median distance between virtual speaker cuts
+       and nearest Silero VAD / Whisper inter-word pause.
+     - `micro_cut_rate`: fraction of virtual cuts shorter than `0.85s` (target: 0%).
+
+  3. Saliency & Narrative Fidelity:
+     - `saliency_recall`: fraction of independent motion/semantic saliency energy
+       (from full-frame dense flow + mask) retained inside the chosen 9:16 crop
+       during non-dialogue action shots.
+     - `text_clip_rate`: fraction of frames where OCR text boxes are partially
+       sliced by the left/right crop edge (worse than full `blur_fit`!).
+
+  4. Updated Production QC Flags (`pipeline/qc.py`):
+     Add/refine actionable flags for Studio operators:
+     - `EDGE_CLIP` (head/eyes/chin/active-shoulder clipped at border)
+     - `HEADROOM_BAD` (eyes too high `< 0.14` or buried low `> 0.58`)
+     - `WIDE_TWO_SHOT` (2+ speakers separated > 45% width; attaches
+       `suggested_split_stack` metadata for 1-click Studio apply)
+     - `WIDE_SMALL_SUBJECT` (subject < 5% height, non-text)
+     - `TEXT_CLIP` (detected subtitle/chyron sliced mid-word by crop boundary)
+     - `EMPTY_RISK`, `FAST_PAN`, `MICRO_CUT`, `LOW_CONF`, `BLUR_FIT`,
+       `SPLIT_STACK`, `MANUAL_FLAG`.
+
+--------------------------------------------------------------------------------
+3. GOLDEN BENCHMARK & ADVERSARIAL SUITE (`tests/benchmark_v6.py`)
+--------------------------------------------------------------------------------
+Build an automated benchmarking & ablation harness that Codex and engineers
+must run after every major PR:
+
+  A. Synthetic & Controlled Edge-Case Suite (No external media required;
+     generated deterministically via FFmpeg + OpenCV/PIL in `tmp`):
+     1. `vfr_sync`: Variable frame rate MP4 -> verifies zero A/V drift & exact
+        frame duration.
+     2. `mixed_aspect`: Alternating 2.39:1 letterbox + 4:3 pillarbox + 16:9
+        shots -> verifies per-shot `active_rect`.
+     3. `ots_dialogue`: Sharp rear speaker + blurred foreground shoulder
+        occluder -> verifies `is_ots_occluder=True` and sharp speaker chosen.
+     4. `rapid_banter_2shot`: Two speakers alternating every 1.2s with zero
+        silence gap -> verifies Viterbi cuts or `WIDE_TWO_SHOT` suggestion
+        without micro-cuts.
+     5. `two_shot_close`: Two faces within 0.45*crop_w -> verifies `TWO_SHOT_MID`
+        keeps both inside frame.
+     6. `subtitle_vs_title`: Bottom-third subtitle on CU actor vs centered
+        wide title card -> verifies `crop` preserved on subtitle shot and
+        `blur_fit` chosen on title card.
+     7. `crash_resume`: Fault injection mid-VLM -> verifies `--resume` yields
+        bit-identical `tracks_v6.json` without re-running completed stages.
+
+  B. Real Feature-Film Benchmark Gate (`input/test_15m.mp4 --start 0 --duration 120`
+     plus full 15-minute run after 2-min gate approval):
+     Report side-by-side v5 baseline vs v6 metrics in `work/<name>/benchmark_v6.json`:
+     - Per-stage timings & total speedup factor (target >= 3.0x faster end-to-end)
+     - Peak PyTorch CUDA MiB & Peak `nvidia-smi` Device MiB (gate: <= 9,500 MiB)
+     - Render FPS (gate: >= 200 fps on 1080p30)
+     - Export Integrity: exact frame count, IDR at every cut, Rec.709 SPS/VUI,
+       audio packet parity, `max_cut_thumbnail_mae < 3.0`
+     - Perceptual Quality:
+       * `eye_line_in_band_rate` (target >= 90% on CU/MS)
+       * `chin_torso_clip_rate` (target <= 2%)
+       * `camera_jerk_rms` (strictly lower than v5)
+       * `vlm_critique_applied_rate` (strictly > 0 on adversarial errors)
+       * `studio_track_click_latency` (target <= 0.6s)
+
+--------------------------------------------------------------------------------
+4. ACCEPTANCE CRITERIA
+--------------------------------------------------------------------------------
+- `python -m tests.benchmark_v6` runs all 7 synthetic adversarial tests + the
+  real 120s clip comparison and exits 0 only when all hard gates pass.
+- No circular metric gaming: perceptual metrics are computed independently of
+  `planner.py`'s internal target trajectory.
+================================================================================

@@ -108,6 +108,10 @@ kbd{color:#8391a8;font-size:.88em}
 .inspector-section .segments+.segments,.inspector-section .wide{margin-top:5px}
 .inspector .wide,.action-grid button{border-color:#2a3448;background:#191f2d}
 .inspector .wide{width:100%}.layout-picker{font-size:11px}
+.framing-choices figure{margin:10px 0}
+.framing-choices figcaption{display:flex;align-items:center;justify-content:space-between;margin-bottom:3px}
+.framing-choices img{display:block;max-width:100%;height:auto;max-height:175px}
+.framing-choices small{display:block;color:#e4bd83;margin-top:3px}
 .transform-row{display:grid;grid-template-columns:62px minmax(24px,1fr) 61px;gap:6px;align-items:center;margin:4px 0;color:#aab9d0}
 .transform-row input[type=number]{width:100%;font-family:Consolas,monospace;text-align:right}
 .inspector-section>select{width:100%}.key-row{display:flex;align-items:center;justify-content:space-between;gap:3px;font-size:10px}

@@ -20,11 +20,12 @@ from pipeline.media import read, save
 from pipeline.export_size import estimate, observed_size
 from pipeline.geometry import compose, recover_detail
 from pipeline.planner import plan as make_plan
-from pipeline.qc import apply_tags, audit, timeline_report
+from pipeline.qc import apply_tags, audit, timeline_report, validate_split_stack
 from pipeline.render import RenderCancelled, render, run_ffmpeg, validate
 from pipeline.schemas import PlanEntry, QCReport, Style, load_tracks, plan_contract
 from pipeline.timeline import source_spans
 from pipeline.video_io import FrameReader, render_source
+from .framing import preview_choices
 from .project import trim_path
 from .tracker_worker import TrackerWorker
 
@@ -302,8 +303,44 @@ def persist(project, previous, new):
 
 
 def preserve_edits(previous, fresh):
-    manual = [e for e in previous["entries"]
-              if e.get("source")=="manual_ui" or e.get("approved") or e.get("manual_flag")]
+    manual = []
+    sequential = [part for e in fresh["entries"] for part in (e.get("merged_from_entries") or [e])]
+    for entry in previous["entries"]:
+        if not (entry.get("source")=="manual_ui" or entry.get("approved") or entry.get("manual_flag")):
+            continue
+        row = dict(entry)
+        if fresh["entries"]:
+            matched = max(sequential,key=lambda e:
+                          min(e["end"],row["end"])-max(e["start"],row["start"]))
+            row.update(shot_id=matched["shot_id"],scene_id=matched.get("scene_id",0))
+            for field in ("narrative_beat","framing_rationale","risk_note"):
+                row.setdefault(field,matched.get(field))
+            if matched.get("editorial_decision"):
+                row.setdefault("editorial_decision",dict(matched["editorial_decision"]))
+            graph = fresh.get("scene_graph",{})
+            nodes = graph.get("nodes",[])
+            node = nodes[row["shot_id"]] if row["shot_id"]<len(nodes) else {}
+            blocked_target = any(row.get("selected_track")==[s["kind"],s["id"]]
+                                 and s["is_ots_occluder"] for s in node.get("subjects",[]))
+            if row["mode"]=="crop" and blocked_target and node.get("primary"):
+                front = node["primary"]
+                row.update(x=front["x"],y=.5,zoom=1.,interpolation="static",keyframes=[],
+                           selected_track=[front["kind"],front["id"]],approved=False,
+                           qc_flags=["OTS_TARGET_REPAIRED"])
+                row["framing_rationale"] = f"Hold the front-facing subject at x={front['x']:.2f} through the reverse angle."
+            if row.get("split_kind")!="cross_shot":
+                try:
+                    validate_split_stack(row,fresh)
+                except ValueError as exc:
+                    # Preserve the original in the edit backup. Keep its cut boundaries.
+                    row.update(mode="crop",selected_track=matched.get("selected_track"),x=matched.get("x",.5),
+                               y=matched.get("y",.5),zoom=1.,keyframes=[],interpolation="static",approved=False,
+                               manual_flag=True,risk_note=str(exc))
+                    row.pop("top_box",None)
+                    row.pop("bottom_box",None)
+            if row.get("source")=="manual_ui" and not blocked_target and "OTS_TARGET_REPAIRED" not in row.get("qc_flags",[]):
+                row["framing_rationale"] = "Preserve the framing selected in Studio."
+        manual.append(row)
     occupied = {e["id"] for e in manual}
     next_id = max(occupied,default=-1)+1
     result = manual.copy()
@@ -318,7 +355,11 @@ def preserve_edits(previous, fresh):
         blocked.append({"start":cursor,"end":stop-1})
     blocked.sort(key=lambda e:e["start"])
     index = 0
+    compatible = []
     for entry in fresh["entries"]:
+        overlap = any(e["end"]>=entry["start"] and e["start"]<=entry["end"] for e in blocked)
+        compatible.extend(entry["merged_from_entries"] if overlap and entry.get("split_kind")=="cross_shot" else [entry])
+    for entry in compatible:
         first,end = entry["start"],entry["end"]
         while index<len(blocked) and blocked[index]["end"]<first:
             index += 1
@@ -417,16 +458,20 @@ def create_app(path, *, project=None):
         baseline=read(original)["entries"] if original.is_file() else plan["entries"]
         qc=project.work/"qc_report.json"
         cast={}
+        cast_by_track = {
+            shot["shot_id"]: {d["id"]: d["cast_id"] for d in shot["faces"] if d.get("cast_id")}
+            for shot in project.signals
+        }
         for e in plan["entries"]:
             key=e.get("selected_track")
             sid=e["shot_id"]
             if key and key[0]=="faces" and sid<len(project.signals):
-                label=next((d.get("cast_id") for d in project.signals[sid]["faces"]
-                            if d["id"]==key[1] and d.get("cast_id")),None)
+                label=cast_by_track.get(sid, {}).get(key[1])
                 if label:
                     cast[e["id"]]=label
         query = urlencode({"project":project.work.name})
         return {"id":project.work.name,"plan":plan,"revision":revision(plan),"baseline":baseline,"cast":cast,
+                "cast_by_track":cast_by_track,
                 "fps":float(Fraction(plan["fps"])),"title":project.source.stem,
                 "qc":read(qc).get("breakdown",{}) if qc.is_file() else {},
                 "waveform_url":f"/api/waveform?{query}","proxy_url":f"/api/media/proxy?{query}","media":dict(project.media)}
@@ -435,18 +480,19 @@ def create_app(path, *, project=None):
     def update(edit: PlanEdit, project: StudioProject = Depends(resolve_project)):
         with project.lock, plan_lock(project.path):
             previous=checked_plan(project,edit.revision)
-            rows=[entry.model_dump(mode="json",exclude_none=True) for entry in edit.entries]
+            rows=[entry.model_dump(mode="json",exclude_unset=True) for entry in edit.entries]
             ids=set()
             for e in rows:
                 if e["id"] in ids:
                     raise HTTPException(422,"Shot IDs must be unique")
                 ids.add(e["id"])
-                times=[point["t_norm"] for point in e["keyframes"]]
+                times=[point["t_norm"] for point in e.get("keyframes",[])]
                 if times!=sorted(set(times)):
                     raise HTTPException(422,"Keyframe times must be unique and strictly increasing")
-                if e["mode"]=="split_stack" and ("top_box" not in e or "bottom_box" not in e):
+                if e["mode"]=="split_stack" and e.get("split_kind")!="cross_shot" and ("top_box" not in e or "bottom_box" not in e):
                     raise HTTPException(422,"Manual split-stack requires both boxes")
                 try:
+                    validate_split_stack(e,previous)
                     apply_tags(e,e.get("qc_flags",[]))
                 except ValueError as exc:
                     raise HTTPException(422,str(exc)) from exc
@@ -476,6 +522,8 @@ def create_app(path, *, project=None):
         entry = next((e for e in plan["entries"] if e["id"]==edit.id),None)
         if entry is None:
             raise HTTPException(404,"Shot not found")
+        if entry.get("split_kind")=="cross_shot":
+            raise HTTPException(422,"Choose an individual source shot before tracking")
         source,origin = render_source(plan)
         if project.media["proxy"]=="ready":
             source,origin = project.proxy,project.proxy_origin
@@ -495,6 +543,64 @@ def create_app(path, *, project=None):
             new = {**previous,"entries":[new_entry if e["id"]==edit.id else e for e in rows]}
             return {"revision":persist(project,previous,new),"entry":new_entry,"keyframes":keyframes}
 
+    def reverse_option(plan,entry,other_id):
+        from pipeline.editorial import merged_entry
+
+        rows = plan["entries"]
+        index = rows.index(entry)
+        for idx in (index-1,index+1):
+            if not 0<=idx<len(rows):
+                continue
+            a,b = sorted((entry,rows[idx]),key=lambda e:e["start"])
+            if (rows[idx]["shot_id"]!=other_id or a.get("split_kind")=="cross_shot" or
+                    b.get("split_kind")=="cross_shot" or a["end"]+1!=b["start"]):
+                continue
+            graph = plan.get("scene_graph",{})
+            edge = next((e for e in graph.get("edges",[]) if e["shots"]==[a["shot_id"],b["shot_id"]]),None)
+            if edge:
+                merged = merged_entry(a,b,edge,graph["nodes"])
+                merged["source"] = "manual_ui"
+                validate_split_stack(merged,plan)
+                return merged
+        raise HTTPException(422,"These sequential cuts do not form an available reverse-angle pair")
+
+    @app.get("/api/shot/{entry_id}/reverse/{other_id}")
+    def reverse_framing(entry_id:int,other_id:int,rev:str,project:StudioProject=Depends(resolve_project)):
+        plan = checked_plan(project,rev)
+        entry = next((e for e in plan["entries"] if e["id"]==entry_id),None)
+        if not entry:
+            raise HTTPException(404,"Shot not found")
+        return reverse_option(plan,entry,other_id)
+
+    @app.get("/api/shot/{entry_id}/framings")
+    def shot_framings(entry_id: int, rev: str, project: StudioProject = Depends(resolve_project)):
+        plan = checked_plan(project, rev)
+        entry = next((row for row in plan["entries"] if row["id"] == entry_id), None)
+        if entry is None:
+            raise HTTPException(404, "Shot not found")
+        shot = None
+        if project.tracks and all(project.tracks[k] == plan[k] for k in ("source", "first", "frames", "fps")):
+            sid = entry["shot_id"]
+            if 0 <= sid < len(project.signals):
+                source_shot = project.signals[sid]
+                if source_shot.get("proxy_samples") and source_shot["start"] <= entry["start"] <= entry["end"] <= source_shot["end"]:
+                    shot = source_shot
+        path, origin = render_source(plan)
+        if project.media["proxy"] == "ready":
+            path, origin = project.proxy, project.proxy_origin
+        try:
+            extras = []
+            for edge in plan.get("scene_graph",{}).get("edges",[]):
+                if entry["shot_id"] in edge["shots"] and entry.get("split_kind")!="cross_shot":
+                    other = next(s for s in edge["shots"] if s!=entry["shot_id"])
+                    try:
+                        extras.append((f"Merge reverse shot {other} as split-stack",reverse_option(plan,entry,other)))
+                    except HTTPException:
+                        continue
+            return preview_choices(plan, entry, shot, lambda frame: project.read_frame(path, frame-origin, "framings"),extras)
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.get("/api/program/{entry_id}/{frame}")
     def program_frame(entry_id: int, frame: int, rev: str, sharpen: bool = False,
                       project: StudioProject = Depends(resolve_project)):
@@ -504,7 +610,11 @@ def create_app(path, *, project=None):
             raise HTTPException(404,"Program frame not found")
         path,origin = render_source(plan)
         try:
-            if plan.get("version",1)>=6 and not (plan["width"]%2 or plan["height"]%2):
+            if entry.get("split_kind")=="cross_shot":
+                from pipeline.nvenc import preview_cross_nv12
+                png = preview_cross_nv12(lambda f:project.read_frame(path,f-origin,"program",pixel_format="nv12"),
+                                         plan,entry,frame,sharpen)
+            elif plan.get("version",1)>=6 and not (plan["width"]%2 or plan["height"]%2):
                 from pipeline.nvenc import preview_nv12
 
                 image = project.read_frame(path,frame-origin,"program",pixel_format="nv12")

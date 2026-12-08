@@ -5,7 +5,9 @@ from statistics import median
 def candidate_groups(shot):
     groups = defaultdict(list)
     for kind in ("faces","objects"):
-        for detection in shot[kind]:
+        for detection in shot.get(kind,[]):
+            if detection.get("is_ots_occluder"):
+                continue
             groups[kind,detection["id"]].append(detection)
     if shot.get("foreground_subject"):
         groups["foreground",0] = shot["foreground_subject"]
@@ -24,12 +26,16 @@ def rank(shot, key, group):
     lead = face and group[0].get("cast_id") is not None and group[0].get("cast_id")==shot.get("scene_lead")
     motion = median(d.get("motion_score",0.) for d in group)
     area = median(d["h"]*d["w"] for d in group)
-    return ((.15+.85*focus)*(.70 if face else .35) + .14*sharp+.23*persistence
+    multiplier = .04 if any(d.get("is_ots_occluder") for d in group) else 1.
+    return multiplier*((.15+.85*focus)*(.70 if face else .35) + .14*sharp+.23*persistence
             + 1.9*spoken + .20*lead + .23*motion + .19*min(1.,area/.15))
 
 
 def choose(shot):
     groups = candidate_groups(shot)
+    front = tuple(shot.get("front_track") or ())
+    if shot.get("grammar","").startswith("OTS_") and front in groups:
+        return front,groups[front]
     decision = shot.get("direction") or {}
     selected = decision.get("selected_track_id")
     labels = shot.get("direction_subjects",{})

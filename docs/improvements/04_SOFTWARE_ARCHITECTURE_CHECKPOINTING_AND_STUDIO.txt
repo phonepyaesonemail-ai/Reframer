@@ -1,0 +1,169 @@
+================================================================================
+SPECIFICATION 04: SOFTWARE ARCHITECTURE, CHECKPOINTING & STUDIO V6
+================================================================================
+Target Modules:
+  - pipeline/schemas.py (new)
+  - pipeline/checkpoint.py (new)
+  - cli.py
+  - pipeline/*.py (schema adoption)
+  - studio/server.py, studio/project.py, studio/app.py, studio/launcher.py
+  - studio_app/src/*
+  - ui/app.py (deprecate/remove or unify)
+
+--------------------------------------------------------------------------------
+1. PROBLEM STATEMENT & OBSERVED ENGINEERING DEBT
+--------------------------------------------------------------------------------
+Code audit of v5 exposes major software reliability & maintainability gaps for
+high-volume feature-film production:
+
+  1. Zero Mid-Run Checkpointing (cli.py:97-136):
+     - All intermediate artifacts (`shots.rgb`, `proxy.mp4`, `mix.wav`,
+       `vocals.wav`) live inside `TemporaryDirectory(dir=work)` and are wiped
+       on exit or crash.
+     - Nothing is saved to disk between `shot_detection` and line 113
+       (`save(work / "tracks_v5.json", tracks)`). If `vlm_director` or
+       `point_tracking` fails at shot 950 of a 1,200-shot feature film, hours of
+       GPU compute are lost!
+  2. Untyped Dict Contracts Across 12 Modules:
+     - Only `director.py` and `studio/server.py` use Pydantic models (for narrow
+       payloads). Every other module reads/mutates raw dicts (`shot.get("pose")`,
+       `d.get("focus_weight", .18)`, `entry.get("selected_track")`).
+     - This has already caused silent version drift bugs:
+       * `studio/app.py:147` reads `tracks_v3.json` instead of `tracks_v5.json`!
+       * `studio/app.py:52` calls `render(...)` without `quality`,
+         `normalize_audio`, or `sharpen_zoom`.
+       * `pipeline/render.py:233` makes `_fast_render` dead code (`version < 5`).
+       * Legacy `ui/app.py` and `ui/index.html` remain alongside `studio/` and
+         `studio_app/`.
+       * Stray zero-byte file `0.8s` sits in repository root.
+  3. Cold GPU Model Reload on Every Studio Point-Track Click:
+     - `benchmark_quality_v5.json` records `api_verification.track_seconds:
+       3.676s` for a single `/api/shot/track-object` click because
+       `point_tracker.py:tracker()` reloads `cotracker3_online` via
+       `torch.hub.load` from scratch on every HTTP request!
+     - `StudioProject.warm_tracking()` (`studio/server.py:152`) only calls
+       `importlib.import_module("pipeline.point_tracker")`, which does NOT
+       preload the model weights or warm CUDA.
+  4. Non-Async Blocking & Redundant Proxy Generation in Studio:
+     - `StudioProject.build_proxy()` re-encodes `edit_proxy.mp4` even if the
+       analysis pass already decoded the source film.
+     - `StudioProject.thumb()` spawns a new `cv2.VideoCapture(str(project.proxy))`
+       per thumbnail HTTP request (`studio/server.py:520`).
+  5. Batch Feature-Film Orchestration:
+     - `cli.py` processes folder inputs strictly sequentially in one loop with
+       no structured per-film status manifest, retry/resume flags (`--resume`),
+       or graceful OOM/stage recovery.
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURAL DESIGN & REFACTORING PLAN
+--------------------------------------------------------------------------------
+
+2.1 UNIFIED TYPED DATA CONTRACTS (`pipeline/schemas.py`)
+Create `pipeline/schemas.py` with strict **Pydantic v2** models (supporting
+`.model_dump()` JSON serialization and fast `TypeAdapter` validation) for all
+pipeline boundaries:
+  - `VideoGeometry`: `width`, `height`, `active_x`, `active_y`, `active_w`,
+    `active_h`, `crop_w`, `fps`, `vfr_normalized`, `first`, `frames`.
+  - `ShotRecord`: `shot_id`, `scene_id`, `start`, `end`, `transition_in`,
+    `active_rect`, `proxy_samples`, `faces: list[FaceDet]`,
+    `objects: list[ObjectDet]`, `pose: list[PoseSignal]`,
+    `saliency: list[SaliencySample]`, `text_regions: list[TextRegion]`,
+    `audio_speakers: list[SpeakerSpan]`, `transcript: str`,
+    `direction: Direction | None`, `point_track: PointTrack | None`.
+  - `TracksDocument` (`schema_version = 6`): replaces ad-hoc `tracks_v5.json`
+    with explicit versioned migration helper `load_tracks(work_dir)` that
+    resolves `tracks_v6.json -> tracks_v5.json -> tracks_v3.json` cleanly.
+  - `PlanEntry`, `Keyframe`, `SplitBox`, `ReframePlan` (`schema_version = 6`):
+    shared by `planner.py`, `qc.py`, `render.py`, `studio/server.py`, and
+    `studio/project.py` (eliminating duplicate `Pose`/`Keyframe`/`Entry` classes
+    in `studio/server.py`).
+  - `QCReport` & `RunReport`: typed telemetry outputs.
+
+2.2 STAGE & SHOT CHECKPOINTING ENGINE (`pipeline/checkpoint.py`)
+Enable crash-safe, resumable execution for 90-120+ minute feature films:
+  - Introduce `work/<video_name>/checkpoint/` containing:
+    1. `manifest.json`: source file fingerprint (`size`, `mtime_ns`, `start`,
+       `duration`, `pipeline_version`), stage completion statuses & timings.
+    2. Persistent stage caches (deleted only with `--clean-cache` or after
+       explicit cleanup):
+       - `shots.json` (after TransNetV2 + scene clustering)
+       - `audio_intel.json` (after Demucs + Silero VAD + Diarization + Whisper)
+       - `tracks_partial.jsonl` (append-only per-shot JSONL written every N=10
+         shots during `tracking_asd`, `visual_intelligence`, `pose_focus`,
+         `vlm_director`, and `point_tracking`).
+  - Add CLI flags in `cli.py`:
+    * `--resume` (default True when `manifest.json` fingerprint matches; skips
+      already-completed stages and resumes `vlm_director` / `point_tracking`
+      from the last checkpointed `shot_id`!)
+    * `--force-reanalyze` (rebuilds from scratch)
+    * `--keep-cache` / `--clean-cache`
+  - Preserve existing manual edits safety: keep `reframe_plan_edit_backup_*`
+    and `preserve_edits()` logic intact when re-planning over a Studio-edited
+    plan.
+
+2.3 CONSOLIDATION & DEAD-CODE CLEANUP
+  - Remove stray root file `0.8s`.
+  - Archive or remove legacy `ui/app.py` and `ui/index.html` (or redirect
+    `ui/app.py` to `studio/server.py` if any test imports it; verify `tests/`
+    before deleting).
+  - Unify Studio frontend: confirm whether `studio/app.py` (PySide6 desktop
+    app) is still actively used alongside `studio/launcher.py` (WebView2 +
+    React `studio_app`). If `studio/app.py` is kept as fallback:
+    * Fix line 147 to use `load_tracks(self.project.path.parent)` instead of
+      hardcoding `tracks_v3.json`.
+    * Pass `quality`, `normalize_audio`, and `sharpen_zoom` in `RenderWorker`.
+    Otherwise deprecate `studio/app.py` cleanly in favor of `studio_app` +
+    `studio/launcher.py`.
+  - Remove unreachable `_fast_render()` in `pipeline/render.py` once Spec 01's
+    GPU renderer passes all verification gates (or fold static fast-path into
+    the unified GPU renderer).
+
+2.4 STUDIO V6 BACKEND & INTERACTIVE UX UPGRADES (`studio/server.py`, `studio_app/`)
+  a) Warm TTL-Cached CoTracker3 Worker (`studio/tracker_worker.py`):
+     - Keep `cotracker3_online` loaded in GPU memory on a dedicated single-thread
+       executor inside `StudioProject` with a **120-second idle TTL eviction**
+       (automatically releases VRAM if idle or before an export starts!).
+     - Target latency for `/api/shot/track-object`: drop from `3.68s` to
+       `<= 0.45s` per click!
+  b) Fast Thumbnail & Frame Cache:
+     - Reuse a pooled `FrameReader` (Spec 01) instead of opening/closing
+       `cv2.VideoCapture` on every `/api/thumbs/{id}` and `/api/program/{id}/{frame}`
+       request.
+     - Pre-generate sprite sheet / batch thumbnails right after `build_proxy()`
+       completes so scrolling 1,000+ shots in a feature film UI is 60fps instant!
+  c) Studio UI Enhancements (`studio_app/src/`):
+     - **One-Click Split-Stack Suggestion Pill**: When an entry has
+       `flag_reason == "WIDE_TWO_SHOT"` and `suggested_split_stack`, display a
+       preview toggle / hotkey (`Shift+4` or "Apply AI Split-Stack") in
+       `InspectorPanel.tsx`.
+     - **Timeline Intelligence Tracks (`TimelinePanel.tsx`)**: Render subtle
+       speaker diarization color bands + transcript/subtitle markers + scene
+       boundaries alongside the waveform so editors spot dialogue cuts at a
+       glance.
+     - **Keyboard Triage Speed**: Add `N` / `Shift+N` (Next/Prev Flagged),
+       `A` (Approve & Auto-Advance to Next Flagged), `R` (Reset to AI Plan),
+       and live QC badge breakdown in `ShotQueuePanel.tsx`.
+  d) Multi-Film Batch Queue (`cli.py`):
+     - Add `--workers-io` / structured batch summary report (`batch_report.json`)
+       in `work/` summarizing per-film status, timings, flagged-shot counts,
+       and failed/skipped inputs without aborting the entire folder batch if one
+       corrupt video fails.
+
+--------------------------------------------------------------------------------
+3. ACCEPTANCE CRITERIA & VERIFICATION GATE
+--------------------------------------------------------------------------------
+1. Schema Validation:
+   - `tests/test_schemas.py` validates round-trip serialization of v6
+     `TracksDocument`, `ReframePlan`, and `QCReport`, plus v3/v5 backward-
+     compatible loading.
+2. Crash-Resume Verification:
+   - Integration test simulates an exception at shot 15/38 during
+     `vlm_director`, re-runs with `--resume`, and asserts shots 0..14 are
+     NOT re-computed and final `tracks_v6.json` matches a clean un-interrupted
+     run identically.
+3. Studio API Latency & Parity:
+   - `/api/shot/track-object` second click latency `<= 0.6s` (down from 3.68s).
+   - Export auto-evicts cached CoTracker3 VRAM cleanly before starting NVENC.
+   - `tests/studio_api_smoke.py`, `tests/studio_delete_entry.py`, and
+     `tests/verify_v5.py` (updated for v6) ALL PASS.
+================================================================================

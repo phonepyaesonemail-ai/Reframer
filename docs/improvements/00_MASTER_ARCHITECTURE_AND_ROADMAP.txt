@@ -1,0 +1,149 @@
+================================================================================
+REFRAMER V6 ARCHITECTURE & MASTER UPGRADE ROADMAP (CODEX IMPLEMENTATION BRIEF)
+================================================================================
+Target Hardware : Windows 11, NVIDIA RTX 4070 12GB VRAM, Python 3.11 (.venv)
+Primary Use Case: High-volume feature film conversion (720p/1080p 16:9 -> 9:16)
+                  for a commercial vertical streaming app with human-in-the-loop
+                  Studio triage.
+Audience        : Codex / Engineering Agents executing modular upgrades.
+
+--------------------------------------------------------------------------------
+1. EXECUTIVE DIAGNOSIS OF CURRENT V5 SYSTEM
+--------------------------------------------------------------------------------
+Reframer v5 already implements an impressive multi-modal stack (TransNetV2,
+Demucs htdemucs_vocals, YOLOv8n-face + ByteTrack + LR-ASD TalkSet, YOLO11n,
+Depth-Anything-V2-Small, FaceNet VGGFace2, RapidOCR, YOLO11n-pose, LK-flow
+saliency, Qwen3-VL-8B-Instruct via llama-server, CoTracker3 online, LP camera
+solver, and a React/FastAPI/WebView2 Studio).
+
+However, inspection of the v5 codebase and the 120-second (3,600-frame) test
+telemetry (work/test_15m/run_report_v5.json, qc_report.json,
+benchmark_quality_v5.json) reveals critical architectural and scientific gaps
+that prevent feature-film throughput and cinema-grade framing quality:
+
+A. THROUGHPUT BOTTLENECK (~3.3x SLOWER THAN REALTIME)
+   Observed timings for just 120s of 1080p30 video:
+   - shot_detection      :  26.374s (22.743s spent decoding 48x27 proxy)
+   - tracking_asd        :  66.890s (21.249s proxy encode + 11.567s Demucs + ~34s ASD)
+   - visual_intelligence :  19.948s (depth 7.53s, text 5.10s, reid 1.99s, saliency 2.48s)
+   - pose_focus          :  10.989s
+   - vlm_director        :  94.174s (38 shots sequentially via Qwen3-VL-8B)
+   - point_tracking      :  33.889s
+   - vlm_critique        :  10.014s (6 shots; applied=0, rejected=4, passed=2)
+   - rendering           : 137.322s (~26.2 fps! CPU cv2 decode/resize -> bgr24 pipe -> NVENC)
+   - TOTAL               : ~399.6s for 120s video (~5 hours for a 90-min film)
+   - Peak GPU memory     : 8,136 MiB device / 1,549.7 MiB PyTorch allocated
+
+B. CRITICAL ML / CV / CINEMATOGRAPHY GAPS
+   1. Rendering (pipeline/render.py): Every output frame undergoes CPU decode,
+      CPU Lanczos resize, CPU unsharp, and raw 6.22 MB/frame bgr24 stdin pipe
+      to FFmpeg (plus CPU BT.709 conversion) before NVENC. Meanwhile _fast_render
+      is dead code for v5 (`version < 5` guard).
+   2. Triple Video Decode: shots.py, analyze.py, and studio/server.py each decode
+      the entire source film independently.
+   3. VLM Critique Zero-Impact & Un-gated Director: vlm_director runs on all 38
+      shots (even trivial 1-speaker closeups), llama-server is started/stopped
+      TWICE (direct + critique), and vlm_critique applied 0/6 fixes because
+      8B VLMs fail at regressing raw normalized target_x/zoom coordinates from
+      small thumbnails.
+   4. Virtual Cuts Under-firing (0 cuts in 120s): virtual_boundaries() uses a
+      brittle greedy 20-frame run + strict 160ms silence-pause proximity rule.
+      Overlapping dialogue or rapid banter never triggers speaker switches.
+   5. Face-Box Framing Instead of Cinematographic Framing:
+      - solve_entry() uses a fixed +0.13/zoom vertical offset rather than shot-
+        scale-aware eye-line and headroom targets (ECU vs CU vs MS vs WS).
+      - Face chips passed to LR-ASD (analyze.py) are unaligned axis-aligned
+        crops; tracks are chunked at 100 frames with repeated freeze-frames on
+        dropouts, degrading ASD on profile/small faces (4/7 QC flags in 120s
+        are WIDE_SMALL_SUBJECT).
+      - vad.py uses a naive 180-3600 Hz FFT energy ratio instead of neural VAD +
+        speaker diarization.
+      - text_guard.py only checks 2 frames (30%, 70%) and forces the whole shot
+        to blur_fit even for transient lower-third subtitles.
+      - shots.py rejects VFR inputs and assumes symmetric static letterboxing.
+   6. Circular QC & Fragile Persistence:
+      - qc.py evaluates occupancy against the same noisy boxes planner.py used
+        (reporting 0.9789 subject coverage alongside 0.7573 empty space).
+      - A 90-minute feature film has zero mid-run checkpointing before
+        tracks_v5.json is written at the end of all GPU stages.
+      - Legacy drift: studio/app.py still references tracks_v3.json; ui/app.py
+        coexists with studio_app; untyped dicts flow across 12 modules.
+
+--------------------------------------------------------------------------------
+2. TARGET V6 ARCHITECTURE & PERFORMANCE BUDGET
+--------------------------------------------------------------------------------
+Goal: Elevate Reframer from an experimental v5 pipeline to a deterministic,
+cinema-grade, production feature-film reframing engine running >= 2x faster than
+realtime end-to-end on a single RTX 4070 12GB (90-min film in <= 35-45 minutes,
+with <= 9.5 GiB peak VRAM).
+
+Target V6 Stage Architecture:
+
+  [Source Video (VFR/CFR, Mixed Aspect)]
+       |
+       +--> Single-Pass NVDEC Demux & Decode (Spec 01)
+       |      |-- 48x27 stream -> TransNetV2 (Hard + Gradual Cuts + Scene Clusters)
+       |      |-- 720p/640p Edit/Analysis Proxy + Per-Shot Active Crop Bounds
+       |      +-- 16kHz PCM Audio -> Demucs (Batched) + Silero VAD + Diarization + Whisper
+       |
+       +--> Per-Shot Perception Engine (Spec 02)
+       |      |-- Landmark-Aligned Face Tracking (SCRFD/YOLO-Face + 5-pt align)
+       |      |-- Native-Cadence / Continuous LR-ASD (no 100f freeze chunking)
+       |      |-- ArcFace Cast Re-ID + Audio-Visual Speaker Binding
+       |      |-- YOLO11-seg / Depth-V2 OTS Occluder Separation + Pose Landmarks
+       |      |-- Dense DIS/NeuFlow Saliency + Full-Shot Text Role Classifier
+       |      +-- Checkpointed incrementally per stage/shot to SQLite/JSONL (Spec 04)
+       |
+       +--> Cinematography Solver & Gated VLM 2.0 (Spec 03)
+       |      |-- Viterbi HMM Speaker-Cut Planner (ASD + Diarization + Pauses)
+       |      |-- Convex Spline/QP Camera Path (Shot-Scale Headroom + Body Bounds)
+       |      |-- Confidence-Gated VLM Director (Skip trivial shots; 1 server life)
+       |      +-- Visual A/B/C/D Candidate Critique (Discrete choice, not float reg.)
+       |
+       +--> Zero-Copy GPU Renderer (Spec 01) & Studio V6 (Spec 04)
+              |-- PyNvVideoCodec / CUDA Crop+Lanczos+Unsharp+BlurFit -> NVENC (>=200fps)
+              +-- Warm CoTracker3 Worker (<0.4s clicks) + Timeline Beat/Transcript UI
+
+Target End-to-End 120s Benchmark Goals (vs v5 399.6s):
+  - Shot detection + Proxy + Audio : <=  25s (down from ~59s)
+  - Tracking + Perception + Pose   : <=  40s (down from ~98s)
+  - Gated VLM Director + Critique  : <=  25s (down from ~104s)
+  - Point Tracking (targeted)      : <=  12s (down from ~34s)
+  - GPU Zero-Copy Rendering        : <=  15s (down from 137s)
+  - Total 120s end-to-end          : <= 115s (3.5x speedup; ~1.0x -> 3x+ on films)
+  - Peak GPU VRAM                  : <= 9,500 MiB (safe margin on 12GB RTX 4070)
+
+--------------------------------------------------------------------------------
+3. SPECIFICATION INDEX & RECOMMENDED CODEX EXECUTION ORDER
+--------------------------------------------------------------------------------
+Feed these self-contained specification files to Codex in order:
+
+  Phase 1 (Foundations, Contracts, Checkpointing & Speed)
+    1. docs/improvements/04_SOFTWARE_ARCHITECTURE_CHECKPOINTING_AND_STUDIO.txt
+       -> Establish typed schemas (pipeline/schemas.py), checkpointing, clean
+          dead code/v3 drift, and frame-accurate seeking before changing ML.
+    2. docs/improvements/01_GPU_DECODE_AND_ZERO_COPY_RENDERING.txt
+       -> Single-pass decode, VFR normalization, dynamic per-shot cropdetect,
+          and GPU-resident rendering (>= 200 fps).
+
+  Phase 2 (Scientific Evaluation Harness Before ML Changes)
+    3. docs/improvements/05_SCIENTIFIC_EVALUATION_AND_BENCHMARK_SUITE.txt
+       -> Build independent perceptual QC metrics and golden evaluation suite
+          so every ML improvement is measured objectively, not circularly.
+
+  Phase 3 (Next-Level ML Perception & Audio-Visual Intelligence)
+    4. docs/improvements/02_NEXT_LEVEL_AUDIO_VISUAL_ML.txt
+       -> Silero VAD, speaker diarization, Whisper timestamps, 5-pt aligned ASD,
+          ArcFace AV-binding, dense optical flow, OTS segmentation, text roles.
+
+  Phase 4 (Cinematography Solver & VLM 2.0)
+    5. docs/improvements/03_CINEMATOGRAPHY_OPTIMIZER_AND_VLM_2_0.txt
+       -> Viterbi speaker-cut DP, spline/QP camera solver with shot-scale
+          headroom & body protection, gated VLM + visual candidate selection.
+
+Each specification file includes:
+  [Problem & Observed Evidence]
+  [Exact Technical / Mathematical / ML Design]
+  [Files & Interfaces to Modify]
+  [Acceptance Criteria & Verification Gate]
+================================================================================

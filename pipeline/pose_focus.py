@@ -31,8 +31,13 @@ def landmarks(points, confidence):
         offset = points[0, 0]-ref[0]
         if abs(offset) > max(.009, span*.105):
             gaze = "right" if offset > 0 else "left"
+    safe = [float(v) for v in np.r_[points[valid][:,:2].min(axis=0),points[valid][:,:2].max(axis=0)]]
+    upper = points[[i for i in range(13) if valid[i]]]
+    if len(upper):
+        safe = [float(v) for v in np.r_[upper.min(axis=0),upper.max(axis=0)]]
     return {"eye_x":float(np.clip(anchor[0],0,1)), "eye_y":float(np.clip(anchor[1],0,1)),
-            "facing":gaze, "face_visible":bool(eyes or valid[0])}
+            **({"shoulders":points[[5,6]].tolist()} if len(shoulders)==2 else {}),
+            "face_confidence":float(max(confidence[:3])), "facing":gaze, "face_visible":bool(eyes or valid[0]),"body_safe_box":safe}
 
 
 def inspect_pose(tracks, tmp, journal=None):

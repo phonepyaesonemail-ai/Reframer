@@ -10,7 +10,8 @@ from time import perf_counter
 import cv2
 import numpy as np
 
-from pipeline.geometry import compose
+from pipeline.geometry import compose, composed_frame
+from pipeline.video_io import FrameReader
 from pipeline.media import read, save, streams, tool
 from pipeline.qc import PENALTIES, timeline_report
 from pipeline.subjects import candidate_groups
@@ -57,13 +58,16 @@ def check_export(plan,output):
     assert copied==packets(plan["source"],True)[:len(copied)]
     end = (copied[-1]["pts"]+copied[-1]["duration"])*Fraction(audio["time_base"])
     assert abs(float(end-120))<1024/int(audio["sample_rate"])
-    checks = [(f,e) for e in plan["entries"] for f in sorted({e["start"],e["end"]})]
+    checks = [(f,e) for e in plan["entries"] for f in sorted({e["start"],e["end"]} |
+              ({e["top_panel"]["end"],e["bottom_panel"]["start"],(e["start"]+e["end"])//2}
+               if e.get("split_kind")=="cross_shot" else set()))]
     indexes = [f for f,_ in checks]
     errors = []
-    with samples(plan["source"],indexes,plan["width"],plan["height"]) as source,samples(
+    with FrameReader(plan["source"],cache=4) as angles,samples(plan["source"],indexes,plan["width"],plan["height"]) as source,samples(
             output,[f-plan["first"] for f in indexes],1080,1920) as program:
         for (f,e),image,encoded in zip(checks,source,program):
-            error = float(abs(thumb(compose(image,plan,e,f))-thumb(encoded)).mean())
+            reference = composed_frame(angles.read,plan,e,f) if e.get("split_kind")=="cross_shot" else compose(image,plan,e,f)
+            error = float(abs(thumb(reference)-thumb(encoded)).mean())
             errors.append((error,f,e["mode"]))
     assert len(errors)==len(checks)
     return dict(fps=str(fps),frames=len(frames),idr_at_entry_starts=len(plan["entries"]),
@@ -79,8 +83,9 @@ def check_warm_clicks(plan,tracks,tmp):
     with live(path,media=False) as address:
         project = get(address,"/api/project")
         assert project["media"]["proxy"]=="ready"
-        target = next(e for e in plan["entries"] if e.get("selected_track") and
-                      50<=e["end"]-e["start"]<=85 and e["mode"]=="crop")
+        compatible = [e for e in plan["entries"] if e.get("selected_track") and
+                      35<=e["end"]-e["start"]<=95 and e["mode"]=="crop"]
+        target = min(compatible,key=lambda e:abs(e["end"]-e["start"]-65))
         groups = candidate_groups(tracks["shots"][target["shot_id"]])
         detection = min(groups[tuple(target["selected_track"])],
                         key=lambda d:abs(d["frame"]-(target["start"]+target["end"])/2))
@@ -128,7 +133,7 @@ def main():
     work = Path("work/test_15m")
     plan = read(work/"reframe_plan_ai.json")
     run = read(work/"run_report_v6_benchmark.json")
-    assert plan["version"]==6 and not any(e["mode"]=="split_stack" for e in plan["entries"])
+    assert plan["version"]==6 and all(e.get("needs_review") for e in plan["entries"] if e["mode"] in {"split_stack","blur_fit"})
     assert run["render_backend"]=="ffmpeg_nvdec_filter_nvenc",run["render_backend"]
     resumed = run["resumed_stages"]
     assert {"ingest","vlm_director","point_tracking"}.issubset(resumed),resumed

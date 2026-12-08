@@ -4,6 +4,43 @@ import cv2
 import numpy as np
 
 
+def resolve_panel_frame(entry, panel_name, output_frame):
+    panel = entry[panel_name]
+    start,end = panel["start"],panel["end"]
+    f = min(entry["end"],max(entry["start"],output_frame))
+    span = end-start
+    if not span:
+        return start
+    if entry["split_sync_mode"]=="lip_sync_turn":
+        if start<=f<=end:
+            return f
+        # Reflect about the cut boundary, changing source frame every two output frames.
+        step = (abs(f-(end if f>end else start))//2)%(2*span)
+        offset = min(step,2*span-step)
+        return end-offset if f>end else start+offset
+    # Round the absolute source coordinate to nearest even, including half-frame ties.
+    duration = max(1,entry["end"]-entry["start"])
+    quotient,remainder = divmod(start*duration+(f-entry["start"])*span,duration)
+    return quotient+int(2*remainder>duration or (2*remainder==duration and quotient%2))
+
+
+def panel_camera(panel):
+    return {**panel,**panel["box"],"mode":"crop"}
+
+
+def panel_rect(plan,panel,frame):
+    x,y,w,h = active_rect(plan,panel)
+    l,t,cw,ch = box_rect(w,h,9/8,*pose(panel_camera(panel),frame))
+    return x+l,y+t,cw,ch
+
+
+def composed_frame(read_frame,plan,entry,frame,size=(1080,1920),*,sharpen=False):
+    if entry.get("split_kind")!="cross_shot":
+        return compose(read_frame(frame),plan,entry,frame,size,sharpen=sharpen)
+    images = [read_frame(resolve_panel_frame(entry,k,frame)) for k in ("top_panel","bottom_panel")]
+    return compose(images,plan,entry,frame,size,sharpen=sharpen)
+
+
 def pose(entry, frame):
     base = tuple(float(entry.get(k,d)) for k,d in (("x",.5),("y",.5),("zoom",1.)))
     points = entry.get("keyframes",[])
@@ -78,15 +115,33 @@ def recover_detail(plan,entry):
     if entry["mode"]=="blur_fit":
         return False
     if entry["mode"]=="split_stack":
-        return max(entry.get(name,{}).get("zoom",1) for name in ("top_box","bottom_box"))>1.15
+        if entry.get("split_kind")=="cross_shot":
+            return any(max([entry[key]["box"]["zoom"],*[p["zoom"] for p in entry[key].get("keyframes",[])]])>1.15
+                       for key in ("top_panel","bottom_panel"))
+        return max((entry.get(name) or {}).get("zoom",1) for name in ("top_box","bottom_box"))>1.15
     zooms = [p["zoom"] for p in entry.get("keyframes",[]) if isinstance(p,dict)]
     return max([entry.get("zoom",1),*zooms])>1.15
 
 
 def compose(image,plan,entry,frame,size=(1080,1920),*,sharpen=False):
     width,height = size
-    active = crop_active(image,plan,entry)
-    if entry["mode"]=="blur_fit":
+    cross = entry.get("split_kind")=="cross_shot"
+    if cross:
+        if not isinstance(image,(list,tuple)) or len(image)!=2:
+            raise ValueError("Cross-shot composition requires both mapped source frames")
+        pieces = []
+        for source,key in zip(image,("top_panel","bottom_panel")):
+            panel = entry[key]
+            active = crop_active(source,plan,panel)
+            frame_id = resolve_panel_frame(entry,key,frame)
+            x,y,w,h = box_rect(active.shape[1],active.shape[0],9/8,*pose(panel_camera(panel),frame_id))
+            pieces.append(cv2.resize(active[y:y+h,x:x+w],(width,height//2),interpolation=cv2.INTER_LANCZOS4))
+        program = np.vstack(pieces)
+        thick = max(1,round(height/960))
+        program[(height-thick)//2:(height-thick)//2+thick] = (18,13,11)
+    else:
+        active = crop_active(image,plan,entry)
+    if not cross and entry["mode"]=="blur_fit":
         w,h = active.shape[1],active.shape[0]
         x,y,cw,ch = box_rect(w,h,9/16,.5,.5)
         small = cv2.resize(active[y:y+ch,x:x+cw],(135,240),interpolation=cv2.INTER_AREA)
@@ -96,8 +151,9 @@ def compose(image,plan,entry,frame,size=(1080,1920),*,sharpen=False):
         x,y = (width-fw)//2,(height-fh)//2
         bg[y:y+fh,x:x+fw] = cv2.resize(active,(fw,fh),interpolation=cv2.INTER_LANCZOS4)
         program = bg
-    else:
-        boxes = framing_boxes(plan,entry,frame)
+    elif not cross:
+        local = {**entry,"active_rect":[0,0,active.shape[1],active.shape[0]]}
+        boxes = framing_boxes(plan,local,frame)
         pieces = []
         for i,(x,y,w,h) in enumerate(boxes):
             out_height = height if len(boxes)==1 else (height//2 if i==0 else height-height//2)

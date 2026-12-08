@@ -135,7 +135,7 @@ def track_point_in_shot(video_path, shot_start, shot_end, seed_t_norm, seed_x_no
     with (nullcontext(backend) if backend else tracker()) as selected:
         points,_ = selected.predict(images,int(np.searchsorted(indices,seed_frame)),
                                     seed_x_norm,seed_y_norm,.012,.017)
-    frames = np.unique(np.r_[dense_frames(shot_start,shot_end,fps),seed_frame])
+    frames = np.unique(np.r_[dense_frames(shot_start,shot_end,fps,interactive=interactive),seed_frame])
     target = np.column_stack([np.interp(frames,indices,points[:,i]) for i in range(2)])
     path, _ = solve_path(frames,target,np.full(len(frames),.025),np.full(len(frames),.025),
                          np.ones(len(frames)),ratio,fps,style,click=True)
@@ -170,9 +170,12 @@ def track_action(tracks,tmp,journal=None):
             key = ("foreground",0)
             group = [dict(d,w=.09,h=.12,confidence=min(.64,.36+d["strength"]/90)) for d in group]
         motion = np.ptp([d["x"] for d in group])
-        intermittent = len(group) < .7*(stop-first)
-        if stop-first>=6 and (motion>.055 or key[0]!="faces" or intermittent or
-                              any(d.get("face_visible") is False for d in group)):
+        persistence = len({d["sample"] for d in group})/(stop-first)
+        hidden = np.mean([d.get("face_visible") is False for d in group])
+        sparse_face = key[0]=="faces" and (persistence<.63 or hidden>.30) and motion>.045
+        active_object = key[0]=="objects" and (motion>.09 or
+                        median(d.get("motion_score",0.) for d in group)>.26)
+        if stop-first>=6 and (sparse_face or active_object or key[0]=="foreground"):
             seed = max(group,key=lambda d:d["confidence"]*(.4+d.get("focus_weight",.4)))
             candidates.append((i,shot,key,group,seed))
     if candidates:
@@ -180,7 +183,7 @@ def track_action(tracks,tmp,journal=None):
             for i,shot,key,group,seed in candidates:
                 first,stop = shot["proxy_samples"]
                 seed_index = min(stop-1,first+seed["sample"])
-                indices = np.unique(np.r_[np.arange(first,stop,2),seed_index,stop-1])
+                indices = np.unique(np.r_[np.arange(first,stop,3),seed_index,stop-1])
                 bounds = scaled_rect(tracks,shot,reader.width,reader.height)
                 images = decode(reader,indices,bounds)
                 center,visibility = backend.predict(images,int(np.searchsorted(indices,seed_index)),

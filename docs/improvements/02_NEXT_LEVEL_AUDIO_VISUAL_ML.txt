@@ -1,0 +1,215 @@
+================================================================================
+SPECIFICATION 02: NEXT-LEVEL AUDIO-VISUAL & COMPUTER VISION PERCEPTION
+================================================================================
+Target Modules:
+  - pipeline/shots.py
+  - pipeline/vad.py
+  - pipeline/analyze.py
+  - pipeline/cast_memory.py
+  - pipeline/depth_focus.py
+  - pipeline/pose_focus.py
+  - pipeline/saliency.py
+  - pipeline/text_guard.py
+  - pipeline/subjects.py
+
+--------------------------------------------------------------------------------
+1. PROBLEM STATEMENT & SCIENTIFIC GAPS IN V5
+--------------------------------------------------------------------------------
+Analysis of v5 perception modules and work/test_15m/qc_report.json reveals:
+  1. Shot & Scene Blindness (shots.py):
+     - `scores, _ = model.predict_frames(...)` discards TransNetV2's second
+       head (`all_frames_pred`), losing dissolve/fade-out transition boundaries.
+     - No scene-level clustering exists; `cast_memory.py` uses an arbitrary
+       180-second sliding time window rather than true scene boundaries.
+  2. Heuristic Audio VAD & Zero Diarization (vad.py & analyze.py):
+     - `vad.py` uses a raw 180-3600 Hz FFT energy ratio (`power[:, band] >=
+       0.43 * power.sum()`) on the Demucs vocal stem. Singing, breath noise,
+       reverb, and crowd chatter trigger false vocal intervals, while rapid
+       dialogue turns lack speaker identity embeddings.
+     - There is NO ASR/transcript signal: the planner and VLM have no idea what
+       is being said, whether off-screen narration/voiceover is happening, or
+       where linguistic clause boundaries fall.
+  3. Degraded LR-ASD Inputs on Small & Profile Faces (analyze.py):
+     - Face detection runs on a 640px proxy (`imgsz=640`, `conf=0.10`), and
+       `face_chip()` extracts an axis-aligned 112x112 box without 5-point
+       landmark alignment.
+     - `track_faces()` splits tracks into <=100-frame chunks (`track[end][0] -
+       first < 100`) and fills missing frames by repeating the nearest visible
+       chip (`visible[min(visible, key=lambda k: abs(k-i))]`). Repeating frozen
+       chips destroys temporal lip-motion cues inside LR-ASD's 3D/temporal
+       convolutions and causes boundary artifacts every 4 seconds.
+     - In qc_report.json, 4 of 7 flagged shots are `WIDE_SMALL_SUBJECT` because
+       small faces in wide shots are poorly detected and unaligned.
+  4. Weak Cross-Modal Cast Memory (cast_memory.py):
+     - `InceptionResnetV1(vggface2)` in FP16 with unweighted mean embeddings
+       and no pose/quality weighting drifts on profile/dark faces.
+     - No audio speaker embedding exists to associate off-screen or turned-away
+       speakers with their visual `cast_id`.
+  5. Over-the-Shoulder (OTS) & Foreground Occluder Confusion (depth_focus.py):
+     - Depth-Anything-V2 computes box median minus ring median, and Laplacian
+       variance measures sharpness. On clean deep-focus OTS shots or dark
+       scenes, an out-of-focus foreground shoulder can still distort saliency,
+       and `objects` vs `faces` lack instance segmentation masks.
+  6. Sparse Optical Flow Failures & Brittle Text Guard (saliency.py, text_guard.py):
+     - `saliency.py` uses 160 Shi-Tomasi corners + LK flow on 320x180; in dark,
+       foggy, or bokeh scenes `inliers < 0.42` zeroes out the entire motion map.
+     - `text_guard.py` scans only 2 frames (30% and 70%), missing transient
+       chyrons/subtitles at 10%/50%/90%, and forces the entire shot to `blur_fit`
+       even for bottom-third subtitles that don't invalidate a speaker close-up.
+
+--------------------------------------------------------------------------------
+2. TECHNICAL DESIGN & ML UPGRADES
+--------------------------------------------------------------------------------
+
+2.1 DUAL-HEAD SHOT TRANSITIONS & SCENE CLUSTERING (pipeline/shots.py)
+  a) Preserve Both TransNetV2 Outputs:
+     - Capture `(single_frame_pred, all_frame_pred) = model.predict_frames(...)`.
+     - Detect hard cuts (`single_frame_pred > 0.5`) AND gradual transitions
+       (dissolves/fades where `all_frame_pred > 0.35` spans >= 4 frames without
+       a sharp `single_frame_pred` spike).
+     - Record `transition_in: "hard" | "dissolve" | "fade"` and
+       `transition_span: [start, end]` per shot so the planner avoids jumping
+       camera position mid-dissolve!
+  b) Scene Segmentation (`pipeline/scenes.py`):
+     - Extract compact visual embeddings (e.g., 512-d CLIP/SigLIP or DINOv2-small
+       pooled features on the shot's median frame, or HSV/structural histogram +
+       depth layout as fast fallback) plus audio acoustic profile per shot.
+     - Group adjacent shots into coherent **Scenes** using Optimal Sequential
+       Clustering (or dynamic programming minimizing intra-scene embedding
+       variance with minimum scene length >= 2 shots / 4s unless visual
+       similarity < cosine 0.55).
+     - Emit `scene_id` per shot. Reset `CastMemory` active scene lead priors at
+       scene boundaries while maintaining global cast IDs across the film!
+
+2.2 NEURAL AUDIO STACK: SILERO VAD + DIARIZATION + FASTER-WHISPER (pipeline/vad.py + audio_intel.py)
+Replace the hand-rolled FFT heuristic with a lightweight, ultra-fast neural
+audio pipeline (~4-6s total for 2 min audio on RTX 4070, <1.2 GB VRAM):
+
+  a) Neural Speech Activity (Silero VAD v5, ONNX/PyTorch CPU/GPU):
+     - Run Silero VAD on the Demucs vocal stem (`16 kHz mono`) with `threshold=0.45`,
+       `min_speech_duration_ms=160`, `min_silence_duration_ms=140`.
+     - Eliminates false speech triggers from singing/sighs/room reverb.
+  b) Speaker Diarization Embeddings (`wespeaker` / SpeechBrain ECAPA-TDNN or
+     pyannote embedding model):
+     - Extract 192-d or 256-d speaker embeddings over sliding 1.2s speech
+       windows (0.4s hop) aligned with Silero VAD intervals.
+     - Cluster embeddings within each scene (Agglomerative / Spectral
+       clustering with cosine threshold) to produce `audio_speaker_id` segments
+       `[(start_frame, end_frame, speaker_cluster_id, confidence)]`.
+  c) Fast Local ASR (`faster-whisper`, `small.en` or `base` int8/fp16 on CUDA):
+     - Run `faster-whisper` (`vad_filter=False` using Silero intervals,
+       `word_timestamps=True`, `compute_type="float16"`).
+     - Produces word-level timestamps + sentence/clause pauses + short
+       transcript per shot (`shot["transcript"]`).
+     - Benefits:
+       1. Distinguishes **narrator / voiceover** (speech present across shots
+          with zero matching ASD face -> tag `has_voiceover: true` so planner
+          does NOT jitter looking for a hidden speaker!).
+       2. Gives `vlm_director` actual dialogue context.
+       3. Provides clause/punctuation boundaries for natural virtual cuts.
+
+2.3 LANDMARK-ALIGNED, HIGH-RES FACE TRACKING & CONTINUOUS LR-ASD (pipeline/analyze.py)
+  a) Higher-Resolution Adaptive Detection:
+     - Decode/run face detection at `960px` or `1280px` width (from `edit_proxy`
+       or tiled ROI crops) instead of `640px`. On RTX 4070 FP16 TensorRT/CUDA,
+       `yolov8n-face` / `SCRFD-2.5G` at `imgsz=960` runs in ~3ms/frame while
+       boosting recall on small wide-shot faces (`h >= 0.025`) by 2-3x!
+     - Prefer a 5-point landmark face detector (`SCRFD` / `InsightFace` or
+       `yolov8n-face` with 5 keypoints if present; otherwise extract 5-point
+       landmarks via lightweight `MediaPipe FaceMesh` or `FAN`/`PFLD` on
+       detected crops).
+  b) Similarity-Aligned 112x112 Face Chips:
+     - Warp each face crop using a 5-point similarity transform (`cv2.estimateAffinePartial2D`)
+       to canonical TalkSet/LR-ASD eye+mouth reference coordinates instead of
+       an unaligned axis-aligned box.
+     - **Important**: Run LR-ASD on **full contiguous face tracks** up to 250-300
+       frames (with overlapping 25-frame stride blends if longer, not hard
+       100-frame cuts!), and for 1-3 frame detector dropouts, interpolate the
+       *bounding box coordinates* linearly from adjacent detections and sample
+       the **actual video frame** at that timestamp—NEVER feed duplicated
+       frozen chips into LR-ASD!
+  c) Native-Cadence Audio-Visual Mapping:
+     - Maintain exact `frame -> audio_sample` mapping via rational arithmetic
+       (`sample_idx = round((frame - first) * 16000 / fps)`), or run ASD at
+       exact 25 fps with linear/lanczos timestamp interpolation of scores back
+       to native frame timestamps (rather than nearest-neighbor integer rounding)
+       and store per-frame `lip_sync_confidence`.
+
+2.4 ARCFACE RE-ID + AUDIO-VISUAL SPEAKER BINDING (pipeline/cast_memory.py)
+  - Upgrade face embedder from `InceptionResnetV1(vggface2)` to **ArcFace
+    (`buffalo_l` `w600k_r50.onnx` / InsightFace)** on GPU using the 5-point
+    aligned 112x112 chips.
+  - Weight each frame's embedding contribution by:
+    `w_i = det_conf * sharpness_score * frontalness_score`
+    (where `frontalness_score` penalizes extreme yaw inferred from 5-pt
+    landmark asymmetry or `pose_focus` gaze).
+  - **Audio-Visual Cross-Modal Binding**:
+    - Whenever a single `cast_id` has high LR-ASD (`score > 0.75`) during an
+      `audio_speaker_id` segment, update a co-occurrence affinity matrix
+      `Bind[audio_speaker_id, cast_id]`.
+    - Result: If `cast_id = C1` is speaking while turning away from camera (or
+      during an OTS shot showing only the back of C1's head + C2's listening
+      face!), the system knows **C1 is talking, not C2**, preventing false
+      reaction-cut errors!
+
+2.5 INSTANCE SEGMENTATION FOR OTS & SUBJECT PROTECTION (depth_focus.py + pose_focus.py)
+  - Replace `yolo11n.pt` (bbox only) with **`yolo11n-seg.pt`** (or `yolo11s-seg.pt`)
+    to obtain pixel-accurate person/object silhouettes alongside bounding boxes.
+  - Compute **Depth-Weighted Mask Separation**:
+    - Evaluate `Depth-Anything-V2-Small` strictly inside the foreground mask vs
+      its morphological dilation ring (1.6x).
+    - Detect **OTS Occluders**: if a person mask touches the bottom/left/right
+      border, has low sharpness (`sharpness_score < 0.25`), no visible eyes
+      (`face_visible == False`), and high foreground depth while a sharper
+      face sits behind it, tag that track `is_ots_occluder = True` so
+      `subjects.py` and `director.py` NEVER mistakenly center the vertical crop
+      on a blurry foreground shoulder!
+  - Compute **Upper-Body Safe Box** (`body_safe_box`) per subject by fusing
+    `face` + `yolo11n-pose` shoulders/torso + `yolo11n-seg` person mask so the
+    planner guarantees neither chin, crown of head, nor active gesturing hands
+    are clipped.
+
+2.6 DENSE OPTICAL FLOW SALIENCY & TEXT ROLE CLASSIFICATION (saliency.py, text_guard.py)
+  - `pipeline/saliency.py`:
+    - Replace sparse 160-point LK flow with **OpenCV DIS Optical Flow
+      (`cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)`)** or
+      GPU **NeuFlow-v2 / RAFT-Small**.
+    - Estimate dominant camera motion via **RANSAC affine/homography on dense
+      flow grid** (subsampled 32x18 vectors) so dark/bokeh scenes still achieve
+      robust camera-motion compensation (`inliers` rarely collapse to 0).
+    - Compute residual motion magnitude *minus* camera flow, fused with edge
+      energy and `yolo11n-seg` / `depth_foreground_score`.
+  - `pipeline/text_guard.py`:
+    - Scan ALL 5 sampled frames (10%, 30%, 50%, 70%, 90%) + RapidOCR on
+      640px/960px frames (RapidOCR took only 5.1s total for 38 shots in v5).
+    - Classify detected text geometry into **Text Roles**:
+      * `TITLE_CARD`: Centered or spans middle 60% height (`0.20 <= y <= 0.80`)
+        and wider than `crop_ratio` -> sets `force_blur_fit = True`.
+      * `BOTTOM_SUBTITLE` / `LOWER_THIRD`: Localized in bottom 22% (`y >= 0.78`)
+        or top 12% (`b <= 0.12`). Store `text_regions` with `role="subtitle"`.
+        Do NOT force `blur_fit` blindly; instead pass `text_regions` to
+        `planner.py` and `qc.py`! Only flag/switch to `blur_fit` if a wide
+        lower-third cannot fit in the crop AND overlaps critical framing.
+
+--------------------------------------------------------------------------------
+3. ACCEPTANCE CRITERIA & VERIFICATION GATE
+--------------------------------------------------------------------------------
+1. Speech & Diarization Precision:
+   - Silero VAD rejects >= 95% of non-speech music/noise clips on a synthetic
+     test harness (singing + instrumental + dialogue mix).
+   - Diarization + Whisper word timestamps populate `tracks["transcript"]` and
+     `shot["audio_speakers"]` in <= 8s for the 120s benchmark clip.
+2. Small/Profile Face Recall & ASD Quality:
+   - On `input/test_15m.mp4` (`--start 0 --duration 120`), `WIDE_SMALL_SUBJECT`
+     + `LOW_CONF` flags drop by >= 50% (from 6 in v5 to <= 3) without lowering
+     QC strictness.
+   - Zero duplicate freeze-frame chips fed into LR-ASD (`analyze.py` interpolates
+     boxes and reads real pixels).
+3. OTS Occluder & Text Role Accuracy:
+   - Unit/integration tests verify blurred OTS shoulders are tagged
+     `is_ots_occluder=True` and never selected as primary subject.
+   - Bottom-third subtitle test clip preserves `crop` mode on a sharp close-up
+     actor while wide centered title-card clip triggers `blur_fit`.
+4. Peak VRAM <= 9,000 MiB across all perception stages (explicit GC +
+   `empty_cache()` between heavy model stages).
+================================================================================

@@ -66,6 +66,8 @@ class Detection(Contract):
 class FaceDet(Detection):
     score: Unit
     cast_id: str | None = None
+    lip_sync_confidence: Unit | None = None
+    landmarks: list[list[float]] | None = None
 
 
 class ObjectDet(Detection):
@@ -94,6 +96,7 @@ class TextRegion(Contract):
     w: Unit
     h: Unit
     text: str = ""
+    role: Literal["title_card","subtitle","lower_third","other"] = "other"
 
     @model_validator(mode="before")
     @classmethod
@@ -109,6 +112,7 @@ class SpeakerSpan(Contract):
     end: Frame
     speaker: str
     confidence: Unit | None = None
+    cast_id: str | None = None
 
 
 class Direction(Contract):
@@ -120,6 +124,10 @@ class Direction(Contract):
     layout: Literal["crop","blur_fit"]
     confidence: Unit
     reason: str = Field(min_length=1,max_length=200)
+    narrative_beat: str = Field(default="",max_length=200)
+    framing_rationale: str = Field(default="",max_length=240)
+    narrative_object: str = Field(default="",max_length=80)
+    source: Literal["vlm","deterministic_cascade"] = "vlm"
 
 
 class PointSample(Contract):
@@ -139,13 +147,16 @@ class NarrativeContext(Contract):
     transcript: str = ""
     audio_speakers: list[SpeakerSpan] = Field(default_factory=list)
     scene_lead: str | None = None
+    has_voiceover: bool = False
+    clause_boundaries: list[Frame] = Field(default_factory=list)
 
 
 class ShotRecord(NarrativeContext):
     shot_id: Frame
     start: Frame
     end: Frame
-    transition_in: Literal["none","hard","gradual"] = "hard"
+    transition_in: Literal["none","hard","gradual","dissolve","fade"] = "hard"
+    transition_span: list[Frame] | None = None
     active_rect: Rect | None = None
     proxy_samples: tuple[Frame,Frame] | None = None
     faces: list[FaceDet] = Field(default_factory=list)
@@ -190,7 +201,41 @@ class Keyframe(SplitBox):
     t_norm: Unit
 
 
+class PanelSource(Contract):
+    shot_id: Frame
+    start: Frame
+    end: Frame
+    box: SplitBox
+    keyframes: list[Keyframe] = Field(default_factory=list)
+    interpolation: Literal["static","linear","ease_in_out"] = "static"
+    cast_id: str | None = None
+    label: str | None = None
+    active_rect: Rect | None = None
+
+    @model_validator(mode="after")
+    def ordered(self):
+        times = [p.t_norm for p in self.keyframes]
+        if self.end < self.start or times != sorted(set(times)):
+            raise ValueError("Invalid panel range or keyframe order")
+        return self
+
+
+class EditorialDecision(Contract):
+    shot_grammar: str
+    cut_reason: str
+    narrative_beat: str
+    framing_rationale: str
+    rejected_alternatives: list[str] = Field(min_length=1,max_length=3)
+    review_prompt: str | None = None
+
+
 class PlanEntry(SplitBox):
+    editorial_decision: EditorialDecision | None = None
+    split_kind: Literal["same_shot","cross_shot"] | None = None
+    split_sync_mode: Literal["lip_sync_turn","parallel_stretch","condense_beat"] | None = None
+    top_panel: PanelSource | None = None
+    bottom_panel: PanelSource | None = None
+    merged_from_entries: list[dict] | None = None
     id: Frame
     shot_id: Frame
     start: Frame
@@ -204,6 +249,9 @@ class PlanEntry(SplitBox):
     active_rect: Rect | None = None
     approved: bool = False
     needs_review: bool = False
+    narrative_beat: str | None = None
+    framing_rationale: str | None = None
+    risk_note: str | None = None
 
     @model_validator(mode="after")
     def valid_entry(self):
@@ -212,7 +260,19 @@ class PlanEntry(SplitBox):
         times = [point.t_norm for point in self.keyframes]
         if times!=sorted(set(times)):
             raise ValueError("Keyframe times must be unique and strictly increasing")
-        if self.mode=="split_stack" and (self.source!="manual_ui" or not self.top_box or not self.bottom_box):
+        if self.split_kind=="cross_shot":
+            a,b = self.top_panel,self.bottom_panel
+            if (self.mode!="split_stack" or not a or not b or not self.split_sync_mode or
+                a.end+1!=b.start or a.shot_id+1!=b.shot_id or self.start!=a.start or
+                len(self.merged_from_entries or [])!=2):
+                raise ValueError("Cross-shot split requires two consecutive panel sources and restore entries")
+            end = a.start+max(a.end-a.start,b.end-b.start) if self.split_sync_mode=="condense_beat" else b.end
+            for saved,panel in zip(self.merged_from_entries,(a,b)):
+                if (saved.get("shot_id"),saved.get("start"),saved.get("end"))!=(panel.shot_id,panel.start,panel.end):
+                    raise ValueError("Restore entries must match the panel sources")
+            if self.end!=end:
+                raise ValueError("Output span does not match panel sync mode")
+        elif self.mode=="split_stack" and (self.source!="manual_ui" or not self.top_box or not self.bottom_box):
             raise ValueError("Split-stack requires two boxes and must be created manually in Studio")
         return self
 
@@ -229,6 +289,8 @@ class ReframePlan(VideoGeometry):
         for entry in self.entries:
             if entry.id in ids or entry.start<cursor or entry.end>=self.first+self.frames:
                 raise ValueError("Timeline IDs must be unique and source spans ordered and disjoint")
+            if entry.split_kind=="cross_shot" and entry.bottom_panel.end>=self.first+self.frames:
+                raise ValueError("Panel source extends outside the analyzed span")
             ids.add(entry.id)
             cursor = entry.end+1
         return self

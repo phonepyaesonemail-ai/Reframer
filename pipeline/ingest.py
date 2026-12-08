@@ -42,7 +42,7 @@ def ingest_proxies(source,start,duration,folder):
 
     w,h = video["width"],video["height"]
     edit_w,edit_h = dimensions(w,h,1280,720)
-    analysis_w,analysis_h = dimensions(w,h,640,360)
+    analysis_w,analysis_h = dimensions(w,h,960,540)
     stop = seconds(count,fps)
     samples = max(1,round(Fraction(count*25,1)/fps))
     began = perf_counter()
