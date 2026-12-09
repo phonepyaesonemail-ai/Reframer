@@ -3,12 +3,14 @@ from fractions import Fraction
 
 import numpy as np
 
-from .geometry import active_rect, pose
-from .planner import energy_profiles, occupancy, subject_path
+from .geometry import active_rect, framing_boxes, pose
+from .planner import energy_profiles, occupancy, subject_path, write_path
+from .schemas import MAX_AUTO_PANEL_ZOOM
+from .split_framing import isolate_paths, panel_poses, tracked_bounds, union
 from .subjects import candidate_groups
 from .text_guard import confirmed_wide_text
 
-PENALTIES = {"OTS_TARGET_REPAIRED":0,"EDGE_CLIP":25,"EMPTY_RISK":22,"WIDE_SMALL_SUBJECT":16,"FAST_PAN":18,
+PENALTIES = {"OTS_TARGET_REPAIRED":0,"ZOOM_FRAMING":0,"EDGE_CLIP":25,"EMPTY_RISK":22,"WIDE_SMALL_SUBJECT":16,"FAST_PAN":18,
              "MICRO_CUT":20,"LOW_CONF":15,"HEADROOM_BAD":20,"TEXT_CLIP":20,"WIDE_TWO_SHOT":18,
              "REVERSE_SHOT_MERGE":0,"BLUR_FIT":0,"SPLIT_STACK":0,"MANUAL_FLAG":0}
 CRITIQUE_FLAGS = {"EDGE_CLIP","EMPTY_RISK","HEADROOM_BAD","TEXT_CLIP","WIDE_TWO_SHOT"}
@@ -27,10 +29,11 @@ RISK_NOTES = {
     "FAST_PAN":"The camera moves quickly enough to distract from the subject.",
     "MICRO_CUT":"The virtual shot is shorter than the minimum hold.",
     "MANUAL_FLAG":"An editor marked this shot for review.",
+    "ZOOM_FRAMING":"Review the automated zoom and subject margins.",
 }
 
 
-def validate_split_stack(entry,plan):
+def validate_split_stack(entry,plan,*,automatic=False,shot=None):
     """Validate the displayed source rectangles and the subjects each panel targets."""
     if entry["mode"]!="split_stack":
         return
@@ -38,13 +41,24 @@ def validate_split_stack(entry,plan):
 
     nodes = plan.get("scene_graph",{}).get("nodes",[])
     cross = entry.get("split_kind")=="cross_shot"
+    if entry.get("source")=="manual_ui" and not automatic:
+        # PlanEntry already validates geometry and cross-shot source structure.
+        # Studio operators can deliberately overlap panels or include an occluder.
+        return
+    if not cross and entry.get("panel_isolation") and entry.get("source")!="manual_ui":
+        node = nodes[entry["shot_id"]] if 0<=entry["shot_id"]<len(nodes) else {}
+        if node.get("grammar","").startswith("OTS_"):
+            raise ValueError("Automatic isolation cannot use an over-the-shoulder angle")
+        verify_isolation(entry,plan,shot)
+        return
     if cross:
         panels = [entry["top_panel"],entry["bottom_panel"]]
         if not any(edge["shots"]==sorted(p["shot_id"] for p in panels)
                    for edge in plan.get("scene_graph",{}).get("edges",[])):
             raise ValueError("The two source shots are not a reverse-angle pair")
     else:
-        panels = [{**entry,"box":entry[k],"keyframes":[]} for k in ("top_box","bottom_box")]
+        panels = [{**entry,"box":entry[k],"keyframes":entry[k].get("keyframes",[]),
+                   "interpolation":entry[k].get("interpolation","static")} for k in ("top_box","bottom_box")]
     boxes = []
     targets = []
     for panel in panels:
@@ -75,26 +89,105 @@ def validate_split_stack(entry,plan):
             raise ValueError("The panels overlap or target the same person. Choose two distinct subjects.")
 
 
+def verify_isolation(entry,plan,shot):
+    frames = np.arange(entry["start"],entry["end"]+1)
+    _,_,w,h = active_rect(plan,entry)
+    subjects = None
+    if shot is not None:
+        fps = float(Fraction(plan["fps"]))
+        groups = candidate_groups(shot)
+        evidence = entry["panel_isolation"]
+
+        def bounds(ref):
+            box,visible = tracked_bounds(groups.get((ref["kind"],ref["track_id"]),[]),frames,fps)
+            if not visible.all():
+                raise ValueError("An automatic split has missing subject evidence")
+            return box
+
+        subjects = [bounds(evidence[key]) for key in ("top_track","bottom_track")]
+        if context := evidence.get("context"):
+            index = ("top","bottom").index(evidence["context_panel"])
+            subjects[index] = union(subjects[index],bounds(context))
+        subjects = np.asarray(subjects)*[w,h,w,h]
+    for i,frame in enumerate(frames):
+        (x,y,cw,ch),(u,v,dw,dh) = framing_boxes(plan,entry,int(frame))
+        if x+cw>u:
+            raise ValueError(f"Automatic split panels overlap at source frame {frame}")
+        if subjects is not None:
+            cages = [(x,y,x+cw,y+ch),(u,v,u+dw,v+dh)]
+            for rect,(left,top,right,bottom) in zip(cages,subjects[:,i]):
+                if rect[0]>left+.5 or rect[1]>top+.5 or rect[2]<right-.5 or rect[3]<bottom-.5:
+                    raise ValueError(f"Automatic split crops a tracked subject at source frame {frame}")
+    for name in ("top_box","bottom_box"):
+        panel = entry[name]
+        if max([panel["zoom"],*[p["zoom"] for p in panel.get("keyframes",[])]])>MAX_AUTO_PANEL_ZOOM:
+            raise ValueError("Automatic panel zoom cannot exceed 2.00x")
+
+
+def zoom_note(entry):
+    if entry.get("source")=="manual_ui" or entry["mode"]=="blur_fit":
+        return None
+    if entry["mode"]=="split_stack":
+        if entry.get("split_kind")=="cross_shot":
+            cameras = [{**entry[k],**entry[k]["box"]} for k in ("top_panel","bottom_panel")]
+        else:
+            cameras = [entry[k] for k in ("top_box","bottom_box")]
+        names = ("Top A","Bottom B")
+    else:
+        cameras,names = [entry],["the crop"]
+    descriptions,zooms = [],[]
+    for name,camera in zip(names,cameras):
+        keys = camera.get("keyframes",[]) if camera.get("interpolation","linear")!="static" else []
+        samples = [p for p in keys if isinstance(p,dict)] or [camera]
+        values = [p.get("zoom",1.) for p in samples]
+        zooms.extend(values)
+        scale = f"{values[0]:.2f}x" if max(values)-min(values)<.005 else f"{min(values):.2f}–{max(values):.2f}x"
+        y = samples[len(samples)//2].get("y",.5)
+        descriptions.append(f"{name} ({scale}, y={y:.2f})")
+    if max(zooms)<=1.05:
+        return None
+    intent = (" to keep the tracked subjects in separate panels" if entry.get("panel_isolation")
+              else " to keep the intended subject readable")
+    return f"Auto-zoomed {' and '.join(descriptions)}{intent}. Review subject margins (ZOOM_FRAMING)."
+
+
 def apply_tags(entry, flags):
-    flags = [flag for flag in flags if flag not in {"BLUR_FIT","SPLIT_STACK","REVERSE_SHOT_MERGE","MANUAL_FLAG"}]
+    flags = [flag for flag in flags if flag not in {"BLUR_FIT","SPLIT_STACK","REVERSE_SHOT_MERGE","MANUAL_FLAG","ZOOM_FRAMING"}]
+    zoom = zoom_note(entry)
+    standoff = entry.get("source")!="manual_ui" and entry.get("framing_state")=="FACING_STANDOFF"
+    if standoff and entry["mode"] not in {"blur_fit","split_stack"}:
+        raise ValueError("Automatic standoff framing must preserve both facing actors")
     if entry["mode"]=="blur_fit":
+        if standoff and "WIDE_TWO_SHOT" not in flags:
+            flags.append("WIDE_TWO_SHOT")
         flags.append("BLUR_FIT")
     if entry["mode"]=="split_stack":
-        if entry.get("source")!="manual_ui" and entry.get("split_kind")!="cross_shot":
-            raise ValueError("Split-stack must be created in Studio")
         flags.append("SPLIT_STACK")
         if entry.get("split_kind")=="cross_shot":
             flags.append("REVERSE_SHOT_MERGE")
+    if zoom:
+        flags.append("ZOOM_FRAMING")
     if entry.get("manual_flag"):
         flags.append("MANUAL_FLAG")
-    concern = ("REVERSE_SHOT_MERGE" if "REVERSE_SHOT_MERGE" in flags else None) or next((flag for flag in flags if flag in RISK_NOTES),None)
+    concern = next((flag for flag in ("REVERSE_SHOT_MERGE","ZOOM_FRAMING") if flag in flags),None) or next((flag for flag in flags if flag in RISK_NOTES),None)
     review = bool(entry.get("manual_flag") or (concern and not entry.get("approved")))
-    if ledger := entry.get("editorial_decision"):
-        entry["editorial_decision"] = {**ledger,"review_prompt":RISK_NOTES.get(concern) if review else None}
+    prompt = zoom or RISK_NOTES.get(concern)
+    if standoff:
+        prompt = f"{entry['framing_rationale']} {zoom or 'Review the shared composition.'}"
+    ledger = entry.get("editorial_decision")
+    if zoom and not ledger:
+        ledger = dict(shot_grammar="Crop" if entry["mode"]=="crop" else "Split Stack",
+                      cut_reason="Preserve the source timing.",narrative_beat="Hold the intended subject.",
+                      framing_rationale="",rejected_alternatives=["A wider framing would reduce subject size."])
+    if ledger:
+        base = ledger["framing_rationale"]
+        base = "" if base.startswith("Auto-zoomed ") else base.partition(" Auto-zoomed ")[0]
+        entry["editorial_decision"] = {**ledger,"review_prompt":prompt if review else None,
+                                       "framing_rationale":f"{base} {zoom or ''}".strip()}
         if entry.get("source")=="manual_ui" and entry.get("framing_rationale"):
             entry["editorial_decision"]["framing_rationale"] = entry["framing_rationale"]
     entry.update(qc_flags=flags, needs_review=review, flag_reason=concern if review else None,
-                 risk_note=RISK_NOTES.get(concern),
+                 risk_note=prompt,
                  qc_score=max(0,100-sum(PENALTIES.get(flag,0) for flag in flags)))
 
 
@@ -114,10 +207,14 @@ def timeline_report(plan):
                           "empty_space_ratio","risk_note")} for e in plan["entries"]])
 
 
-def wide_suggestion(shot,entry):
+def wide_suggestion(shot,entry,ratio,width,height,fps):
     from .subjects import rank
 
-    if entry.get("two_shot_tracks") or entry["start"]!=shot["start"] or entry["end"]!=shot["end"]:
+    reaction = entry.get("framing_state")=="CONTEXT_TO_REACTION"
+    if entry["mode"]!="crop" or entry.get("framing_state","").startswith("DIVERGENCE_") or entry.get("two_shot_tracks") or (not reaction and
+            (entry["start"]!=shot["start"] or entry["end"]!=shot["end"])):
+        return None
+    if shot.get("grammar","").startswith("OTS_"):
         return None
     groups = candidate_groups(shot)
     faces = sorted((key for key in groups if key[0]=="faces"),key=lambda k:rank(shot,k,groups[k]),
@@ -125,15 +222,38 @@ def wide_suggestion(shot,entry):
     if len(faces)<2:
         return None
     a,b = (groups[k] for k in faces[:2])
+    if reaction:
+        a,b = ([d for d in g if entry["start"]<=d["frame"]<=entry["end"]] for g in (a,b))
+        if min(map(len,(a,b)))<.45*(entry["end"]-entry["start"]+1):
+            return None
     def box(group):
         return {k:float(np.clip(np.median([d[k] for d in group]),0,1)) for k in ("x","y")}|{"zoom":1.}
     left,right = box(a),box(b)
-    if abs(left["x"]-right["x"])<=.45:
+    if abs(left["x"]-right["x"])<=(max(.37,1.1*ratio) if reaction else .45):
         return None
     rates = [np.percentile([d["score"] for d in group],80) for group in (a,b)]
-    if min(rates)<.52 and min(rank(shot,key,groups[key]) for key in faces[:2])<.65:
+    if not reaction and min(rates)<.52 and min(rank(shot,key,groups[key]) for key in faces[:2])<.65:
         return None
-    return dict(top_box=left,bottom_box=right)
+    frames = np.arange(entry["start"],entry["end"]+1)
+    if left["x"]>right["x"]:
+        a,b = b,a
+    a,seen_a = tracked_bounds(a,frames,fps)
+    b,seen_b = tracked_bounds(b,frames,fps)
+    targets,apertures,limits,valid = isolate_paths(a,b,width,height,fps)
+    visible = seen_a & seen_b
+    # The editor can preview a reaction suggestion with a brief lead-in before
+    # both faces resolve. Automatic timeline splits require evidence every frame.
+    if reaction and visible.any():
+        first_visible = int(np.argmax(visible))
+        if first_visible<=round(.45*fps) and visible[first_visible:].all():
+            visible[:first_visible] = True
+    if not (valid & visible).all():
+        return None
+    result = dict(top_box={},bottom_box={})
+    for key,target,aperture,bounds in zip(result,targets,apertures,limits):
+        path = panel_poses(target,aperture,bounds,width,height,fps)
+        write_path(result[key],frames,path,force_keys=bool(np.any(np.ptp(path,axis=0)>1e-8)))
+    return result
 
 
 def measure(entry, shot, plan, *, repair=False):
@@ -143,9 +263,9 @@ def measure(entry, shot, plan, *, repair=False):
     frames = np.arange(entry["start"],entry["end"]+1)
     key = tuple(entry.get("selected_track") or ())
     group = [d for d in candidate_groups(shot).get(key,[]) if frames[0]<=d["frame"]<=frames[-1]]
-    subject = subject_path(shot,key,group,frames)
-    flags = []
-    suggestion = wide_suggestion(shot,entry)
+    subject = subject_path(shot,key,group,frames,fps)
+    flags = [f for f in entry.get("qc_flags",[]) if f=="OTS_TARGET_REPAIRED"]
+    suggestion = wide_suggestion(shot,entry,ratio,width,height,fps)
     entry.pop("suggested_split_stack",None)
     if suggestion:
         flags.append("WIDE_TWO_SHOT")
@@ -231,7 +351,7 @@ def audit(plan, tracks, *, repair=True):
     for entry in plan["entries"]:
         shot = tracks["shots"][entry["shot_id"]]
         if entry["mode"]=="split_stack":
-            validate_split_stack(entry,plan)
+            validate_split_stack(entry,plan,shot=shot)
         if entry.get("source")=="manual_ui" or entry.get("approved") or entry.get("split_kind")=="cross_shot":
             entry.setdefault("narrative_beat",(shot.get("direction") or {}).get("narrative_beat") or
                              "The shot continues the scene.")

@@ -8,6 +8,9 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter,
 from .media import read
 
 VERSION = 6
+MAX_ZOOM = 3.0
+MAX_AUTO_CROP_ZOOM = 1.40
+MAX_AUTO_PANEL_ZOOM = 2.0
 Unit = Annotated[float, Field(ge=0, le=1)]
 Frame = Annotated[int, Field(ge=0)]
 Rect = Annotated[tuple[Frame, Frame, Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)]],
@@ -195,29 +198,44 @@ class TracksDocument(VideoGeometry):
 class SplitBox(Contract):
     x: Unit = .5
     y: Unit = .5
-    zoom: float = Field(default=1.,ge=1,le=1.4)
+    zoom: float = Field(default=1.,ge=1,le=MAX_ZOOM)
 
 
 class Keyframe(SplitBox):
     t_norm: Unit
 
 
-class PanelSource(Contract):
+class CameraMotion(Contract):
+    keyframes: list[Keyframe] = Field(default_factory=list)
+    interpolation: Literal["static","linear","ease_in_out"] = "static"
+    motion_interpolation: Literal["static","linear","ease_in_out"] | None = None
+
+    @field_validator("keyframes")
+    @classmethod
+    def ordered_keys(cls, points):
+        times = [p.t_norm for p in points]
+        if times != sorted(set(times)):
+            raise ValueError("Keyframe times must be unique and strictly increasing")
+        return points
+
+
+class PanelBox(SplitBox, CameraMotion):
+    """Same-shot panel pose with a timeline local to its entry."""
+
+
+class PanelSource(CameraMotion):
     shot_id: Frame
     start: Frame
     end: Frame
     box: SplitBox
-    keyframes: list[Keyframe] = Field(default_factory=list)
-    interpolation: Literal["static","linear","ease_in_out"] = "static"
     cast_id: str | None = None
     label: str | None = None
     active_rect: Rect | None = None
 
     @model_validator(mode="after")
     def ordered(self):
-        times = [p.t_norm for p in self.keyframes]
-        if self.end < self.start or times != sorted(set(times)):
-            raise ValueError("Invalid panel range or keyframe order")
+        if self.end < self.start:
+            raise ValueError("Invalid panel range")
         return self
 
 
@@ -230,7 +248,25 @@ class EditorialDecision(Contract):
     review_prompt: str | None = None
 
 
-class PlanEntry(SplitBox):
+class IsolationTrack(Contract):
+    kind: Literal["faces","objects"]
+    track_id: int
+
+
+class PanelIsolation(Contract):
+    top_track: IsolationTrack
+    bottom_track: IsolationTrack
+    context: IsolationTrack | None = None
+    context_panel: Literal["top","bottom"] | None = None
+
+    @model_validator(mode="after")
+    def distinct(self):
+        if self.top_track==self.bottom_track or (self.context is None)!=(self.context_panel is None):
+            raise ValueError("Isolation needs two distinct subjects and an assigned panel for any context")
+        return self
+
+
+class PlanEntry(SplitBox, CameraMotion):
     editorial_decision: EditorialDecision | None = None
     split_kind: Literal["same_shot","cross_shot"] | None = None
     split_sync_mode: Literal["lip_sync_turn","parallel_stretch","condense_beat"] | None = None
@@ -244,10 +280,9 @@ class PlanEntry(SplitBox):
     end: Frame
     mode: Literal["crop","blur_fit","split_stack"]
     source: str = "ai"
-    interpolation: Literal["static","linear","ease_in_out"] = "static"
-    keyframes: list[Keyframe] = Field(default_factory=list)
-    top_box: SplitBox | None = None
-    bottom_box: SplitBox | None = None
+    top_box: PanelBox | None = None
+    bottom_box: PanelBox | None = None
+    panel_isolation: PanelIsolation | None = None
     active_rect: Rect | None = None
     approved: bool = False
     needs_review: bool = False
@@ -259,9 +294,6 @@ class PlanEntry(SplitBox):
     def valid_entry(self):
         if self.end<self.start:
             raise ValueError("Shot ends before it starts")
-        times = [point.t_norm for point in self.keyframes]
-        if times!=sorted(set(times)):
-            raise ValueError("Keyframe times must be unique and strictly increasing")
         if self.split_kind=="cross_shot":
             if not self.top_panel or not self.bottom_panel:
                 raise ValueError("Cross-shot split requires both panel sources")
@@ -276,8 +308,18 @@ class PlanEntry(SplitBox):
                     raise ValueError("Restore entries must match the panel sources")
             if self.end!=end:
                 raise ValueError("Output span does not match panel sync mode")
-        elif self.mode=="split_stack" and (self.source!="manual_ui" or not self.top_box or not self.bottom_box):
-            raise ValueError("Split-stack requires two boxes and must be created manually in Studio")
+        elif self.mode=="split_stack":
+            if not self.top_box or not self.bottom_box:
+                raise ValueError("Split-stack requires two panel boxes")
+            if self.source!="manual_ui":
+                if self.split_kind!="same_shot" or not self.panel_isolation:
+                    raise ValueError("Automatic same-shot split requires tracked isolation evidence")
+                for panel in (self.top_box,self.bottom_box):
+                    if max([panel.zoom,*(key.zoom for key in panel.keyframes)])>MAX_AUTO_PANEL_ZOOM:
+                        raise ValueError("Automatic same-shot panel zoom cannot exceed 2.00x")
+        elif self.mode=="crop" and self.source!="manual_ui":
+            if max([self.zoom,*(key.zoom for key in self.keyframes)])>MAX_AUTO_CROP_ZOOM:
+                raise ValueError("Automatic portrait crop zoom cannot exceed 1.40x")
         return self
 
 

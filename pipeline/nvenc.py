@@ -19,42 +19,53 @@ def crop(rect,name=""):
     return f"crop{name}={w}:{h}:{x}:{y}:exact=1"
 
 
-def commands(plan,entry,fps,label):
-    prior = source_boxes(plan,entry,entry["start"])[0]
-    for frame in range(entry["start"]+1,entry["end"]+1):
-        rect = source_boxes(plan,entry,frame)[0]
-        changes = [f"crop@{label} {key} {value}" for key,value,last in
-                   zip(("w","h","x","y"),(*rect[2:],*rect[:2]),(*prior[2:],*prior[:2])) if value!=last]
+def crop_commands(start,end,boxes_at,fps,labels):
+    prior = boxes_at(start)
+    for frame in range(start+1,end+1):
+        boxes = boxes_at(frame)
+        changes = [f"crop@{label} {key} {value}"
+                   for label,rect,previous in zip(labels,boxes,prior)
+                   for key,value,last in zip(("w","h","x","y"),(*rect[2:],*rect[:2]),
+                                             (*previous[2:],*previous[:2])) if value!=last]
         if changes:
             # Schedule just before the exact frame PTS to avoid float equality at
             # fractional rates. All commands apply before that frame is cropped.
-            yield f"{seconds((frame-entry['start'])-.125,fps)} "+", ".join(changes)+";"
-        prior = rect
+            yield f"{seconds((frame-start)-.125,fps)} "+", ".join(changes)+";"
+        prior = boxes
 
 
-def filter_entry(plan,entry,frame,source,output,label,sharpen=False,command_path=None):
+def send_commands(path, events):
+    events = list(events)
+    if not events:
+        return ""
+    path.write_text("\n".join(events),encoding="ascii")
+    name = path.as_posix().replace("'","'\\\\''")
+    return f"sendcmd=f='{name}',"
+
+
+def filter_entry(plan,entry,frame,source,output,label,sharpen=False,prefix="",*,rgb=False):
     boxes = source_boxes(plan,entry,frame)
     tail = (",unsharp=3:3:0.35:3:3:0.0" if sharpen and recover_detail(plan,entry) else "")
     if entry["mode"]=="crop":
-        prefix = "" if command_path is None else f"sendcmd=f='{command_path}',"
         return f"{source}{prefix}{crop(boxes[0],'@'+label)},{FINISH}{tail}{output}"
     a,b,t,d = (f"[{label}{suffix}]" for suffix in ("a","b","t","d"))
     if entry["mode"]=="split_stack":
         scale = "scale=1080:960:flags=lanczos:param0=4:out_color_matrix=bt709,setsar=1"
-        return (f"{source}split{a}{b};{a}{crop(boxes[0])},{scale}{t};"
-                f"{b}{crop(boxes[1])},{scale}{d};{t}{d}vstack{tail}{output}")
+        return (f"{source}{prefix}split{a}{b};{a}{crop(boxes[0],'@'+label+'p0')},{scale}{t};"
+                f"{b}{crop(boxes[1],'@'+label+'p1')},{scale}{d};{t}{d}vstack{tail}{output}")
     x,y,w,h = active_rect(plan,entry)
     from .geometry import box_rect
 
     cx,cy,cw,ch = box_rect(w,h,9/16,.5,.5)
+    blur_in,blur_out,overlay = ("gbrp","gbrp","gbrp") if rgb else ("yuv444p","yuv420p","yuv420")
     # Blur full-resolution chroma at the same radius as luma before subsampling.
     return (f"{source}split{a}{b};"
-            f"{a}{crop((x+cx,y+cy,cw,ch))},scale=136:240:flags=area,format=yuv444p,"
-            f"gblur=sigma=6:steps=4,format=yuv420p,"
+            f"{a}{crop((x+cx,y+cy,cw,ch))},scale=136:240:flags=area,format={blur_in},"
+            f"gblur=sigma=6:steps=4,format={blur_out},"
             f"scale=1080:1920:flags=bilinear:out_color_matrix=bt709,setsar=1{t};"
             f"{b}{crop((x,y,w,h))},scale=1080:1920:force_original_aspect_ratio=decrease:"
             f"force_divisible_by=2:flags=lanczos:param0=4:out_color_matrix=bt709,setsar=1{d};"
-            f"{t}{d}overlay=(W-w)/2:(H-h)/2:format=yuv420{tail}{output}")
+            f"{t}{d}overlay=(W-w)/2:(H-h)/2:format={overlay}{tail}{output}")
 
 
 def cross_graph(plan,entry,origin,label,fps,folder,sharpen):
@@ -67,18 +78,8 @@ def cross_graph(plan,entry,origin,label,fps,folder,sharpen):
         rect = panel_rect(plan,panel,start)
         dynamic = ""
         if panel.get("keyframes") and panel.get("interpolation")!="static":
-            events = []
-            previous = rect
-            for f in range(start+1,end+1):
-                current = panel_rect(plan,panel,f)
-                if current!=previous:
-                    changes = [f"crop@{name} {k} {v}" for k,v in zip(("w","h","x","y"),(*current[2:],*current[:2]))]
-                    events.append(seconds(f-start-.125,fps)+" "+", ".join(changes)+";")
-                    previous = current
-            if events:
-                path = folder/f"{name}.txt"
-                path.write_text("\n".join(events),encoding="ascii")
-                dynamic = f"sendcmd=f='{path.as_posix()}',"
+            dynamic = send_commands(folder/f"{name}.txt",crop_commands(
+                start,end,lambda f:[panel_rect(plan,panel,f)],fps,[name]))
         order = " ".join(str(resolve_panel_frame(entry,key,f)-start)
                          for f in range(entry["start"],entry["end"]+1))
         pad = out_count-(end-start+1)
@@ -91,12 +92,14 @@ def cross_graph(plan,entry,origin,label,fps,folder,sharpen):
     return nodes
 
 
-def graph(plan,entries,fps,folder,sharpen,hardware):
+def graph(plan,entries,fps,folder,sharpen,hardware,*,rgb=False):
     origin = entries[0]["start"]
     nodes = []
     labels = [f"s{i}" for i in range(len(entries))]
     # Planar chroma preserves channel order when an exact crop begins on an odd X.
     decoding = "scale_cuda=format=yuv420p,hwdownload,format=yuv420p" if hardware else "format=yuv420p"
+    if rgb:
+        decoding = (decoding+"," if hardware else "")+"scale=in_color_matrix=bt709:out_range=pc,format=gbrp"
     if len(entries)>1:
         nodes.append(f"[0:v]{decoding},split={len(entries)}"+"".join(f"[{s}]" for s in labels))
     else:
@@ -109,23 +112,27 @@ def graph(plan,entries,fps,folder,sharpen,hardware):
             continue
         begin,end = entry["start"]-origin,entry["end"]+1-origin
         nodes.append(f"[{label}]trim=start_frame={begin}:end_frame={end},setpts=PTS-STARTPTS[in{i}]")
-        command_path = None
-        if entry["mode"]=="crop" and entry.get("keyframes") and entry.get("interpolation")!="static":
-            events = list(commands(plan,entry,fps,label))
-            if events:
-                file = folder/f"crop-{i}.txt"
-                file.write_text("\n".join(events),encoding="ascii")
-                command_path = file.as_posix().replace("'","'\\\\''")
+        cameras = []
+        if entry["mode"]=="crop":
+            cameras = [(label,entry)]
+        elif entry["mode"]=="split_stack":
+            cameras = [(f"{label}p{index}",entry.get(key) or {})
+                       for index,key in enumerate(("top_box","bottom_box"))]
+        dynamic = ""
+        if any(camera.get("keyframes") and camera.get("interpolation")!="static" for _,camera in cameras):
+            dynamic = send_commands(folder/f"crop-{i}.txt",crop_commands(
+                entry["start"],entry["end"],lambda f:source_boxes(plan,entry,f),fps,[name for name,_ in cameras]))
         nodes.append(filter_entry(plan,entry,entry["start"],f"[in{i}]",f"[v{i}]",label,
-                                  sharpen,command_path))
+                                  sharpen,dynamic,rgb=rgb))
     joined = "".join(f"[v{i}]" for i in range(len(entries)))
-    nodes.append(f"{joined}concat=n={len(entries)}:v=1:a=0,setpts=N/({fps}*TB),format=nv12[out]")
+    pix_fmt = "gbrp" if rgb else "nv12"
+    nodes.append(f"{joined}concat=n={len(entries)}:v=1:a=0,setpts=N/({fps}*TB),format={pix_fmt}[out]")
     file = folder/"filter.txt"
     file.write_text(";\n".join(nodes),encoding="utf-8")
     return file
 
 
-def encode_native(plan,entries,fps,encoded,cuts,options,sharpen,progress,cancel,total,observed):
+def encode_native(plan,entries,fps,encoded,cuts,options,sharpen,progress,cancel,total,observed,*,rgb=False):
     from .render import run_ffmpeg
 
     folder = encoded.parent
@@ -136,19 +143,22 @@ def encode_native(plan,entries,fps,encoded,cuts,options,sharpen,progress,cancel,
         if observed and encoded.is_file():
             observed(min(done,total),total,encoded.stat().st_size)
 
-    for hardware in (True,False):
-        script = graph(plan,entries,fps,folder,sharpen,hardware)
+    configurations = (True,False) if not (plan["width"]%2 or plan["height"]%2) else (False,)
+    pix_fmt = "gbrp" if rgb else "nv12"
+    for hardware in configurations:
+        script = graph(plan,entries,fps,folder,sharpen,hardware,rgb=rgb)
         decode = (["-hwaccel","cuda","-hwaccel_output_format","cuda","-extra_hw_frames","16"]
                   if hardware else ["-threads","8"])
         try:
             run_ffmpeg(["-loglevel","error","-filter_complex_threads","5",
                 "-ss",seconds(entries[0]["start"]-origin,fps),*decode,"-i",source,
                 "-/filter_complex",script,"-map","[out]","-an","-frames:v",total,
-                "-c:v","h264_nvenc",*options,"-pix_fmt","nv12","-color_primaries","bt709",
+                "-c:v","h264_nvenc",*options,"-pix_fmt",pix_fmt,"-color_primaries","bt709",
                 "-color_trc","bt709","-g","300","-bf","0","-forced-idr","1",
                 "-/force_key_frames",cuts,"-fps_mode","cfr","-r",str(fps),
-                "-video_track_timescale",fps.numerator,encoded],folder,cancel,notify)
-            return "ffmpeg_nvdec_filter_nvenc" if hardware else "ffmpeg_decode_filter_nvenc"
+                "-video_track_timescale",fps.numerator,encoded],folder,cancel,notify,stall_timeout=60)
+            backend = "ffmpeg_nvdec_filter_nvenc" if hardware else "ffmpeg_decode_filter_nvenc"
+            return backend+"_rgb" if rgb else backend
         except RuntimeError as exc:
             if not hardware:
                 raise

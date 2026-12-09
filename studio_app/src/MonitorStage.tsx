@@ -75,7 +75,7 @@ export default function MonitorStage() {
         requested.current=undefined
       if(!s.playing||!s.loop)loopShot=undefined
       if(s.playing && s.loop && loopShot===undefined)loopShot=playbackEntry(s)?.id
-      if(!master.seeking && !master.paused && requested.current===undefined){
+      if(s.playing && !master.seeking && !master.paused && requested.current===undefined){
         const active=origin+Math.floor(master.currentTime*project.fps + .0001)
         const e=playbackEntries(s).find(e=>e.id===loopShot)
         if(e && active>e.end)go(e.start)
@@ -104,10 +104,11 @@ export default function MonitorStage() {
       const hover=state.aiPreview?undefined:state.hoverEntry
       const overlayEntry=hover??entry
       const panelKey=state.boxIndex===1?'bottom_panel':'top_panel'
+      const selectedPanel=overlayEntry?.mode==='split_stack'?state.boxIndex:0
       const displayed=entry?.split_kind==='cross_shot'?resolvePanelFrame(entry,panelKey,state.frame):state.frame
       const previous=state.aiPreview?(at(state.entries,displayed)??at(state.entries,state.frame)):undefined
       drawSource(a,entry?.split_kind==='cross_shot'&&state.boxIndex===1&&second.current?second.current:v,
-        project.plan,overlayEntry,hover?transforms(hover,state.frame):points,overlay?tracks:[],displayed,state.boxIndex,
+        project.plan,overlayEntry,hover?transforms(hover,state.frame):points,overlay?tracks:[],displayed,selectedPanel,
         previous,!!state.aiPreview)
       const native=!state.aiPreview&&!state.playing&&!state.draft&&state.saving==='Saved'&&still?.frame===state.frame&&
         still.rev===state.committed&&still.project===project.id?still.image:undefined
@@ -151,6 +152,12 @@ export default function MonitorStage() {
       <button className={overlay?'selected':''} title="AI tracks" aria-label="AI tracks" onClick={()=>useStudio.setState({overlay:!overlay})}><ScanFace size={16}/></button>
       <button className={motionTrail?'selected':''} title="Motion path trail" aria-label="Motion path trail" onClick={()=>useStudio.setState({motionTrail:!motionTrail})}><Route size={16}/></button>
       <button className={safe?'selected':''} title="Social safe zone" aria-label="Social safe zone" onClick={()=>useStudio.setState({safe:!safe})}><Crosshair size={16}/></button>
+      <TrackingStatus/>
     </div>
   </section>
+}
+
+function TrackingStatus() {
+  const armed=useStudio(s=>s.trackMode)
+  return <span className={`tracking-status ${armed?'armed':''}`} title="Object tracking picker (T)"><i/>T {armed?'ON':'OFF'}</span>
 }

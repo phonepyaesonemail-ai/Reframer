@@ -10,6 +10,7 @@ export default function useHotkeys() {
         event.preventDefault();useStudio.setState({palette:s.palette?undefined:'commands'});return
       }
       if(key==='escape'){
+        if(s.trackMode)useStudio.setState({trackMode:false,trackHint:undefined})
         if(!s.palette&&!s.exportOpen&&!s.projectPicker&&(s.aiPreview||s.aiWorking)){event.preventDefault();discardAI();return}
         useStudio.setState(s.palette?{palette:undefined}:s.exportOpen?{exportOpen:false}:
           s.projectPicker?{projectPicker:false}:{trackMode:false,trackHint:undefined});return

@@ -145,7 +145,8 @@ def main():
             b={**entry,"id":1,"start":45,"mode":"split_stack","keyframes":[],"interpolation":"static",
                "top_box":{"x":.20,"y":.53,"zoom":1.4},"bottom_box":{"x":.80,"y":.47,"zoom":1.4}}
             edit([a,{**b,"source":"ai"}],expected=422)
-            edit([a,{**b,"top_box":b["bottom_box"]}],expected=422)
+            edit([a,{**b,"top_box":b["bottom_box"]}])
+            assert read(path)["entries"][1]["top_box"]==b["bottom_box"]
             edit([a,b])
             b.update(approved=True,needs_review=False,flag_reason=None)
             edit([a,b])

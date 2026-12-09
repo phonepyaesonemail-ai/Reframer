@@ -141,8 +141,12 @@ def run(source, options):
                         ("planning","qc_first_pass","vlm_critique")}}
 
             framing_stage = f"framing_{options.style}"
-            result = stage(f"{framing_stage}_v63r2",finish_plan)
-            timings[framing_stage] = timings.pop(f"{framing_stage}_v63r2")
+            framing_hash = sha256()
+            for module in ("planner.py","scene_graph.py","split_framing.py","qc.py","director.py","editorial.py","geometry.py","schemas.py"):
+                framing_hash.update((Path("pipeline")/module).read_bytes())
+            framing_key = f"{framing_stage}_{framing_hash.hexdigest()[:12]}"
+            result = stage(framing_key,finish_plan)
+            timings[framing_stage] = timings.pop(framing_key)
             director_stack.close()
             timings.update(result["timings"])
             ai = plan_contract(result["plan"]).model_dump(mode="json",exclude_none=True)
@@ -150,7 +154,7 @@ def run(source, options):
                 entry.setdefault("risk_note",None)
                 entry["editorial_decision"].setdefault("review_prompt",None)
             plan = ai
-            if plan_path.is_file():
+            if plan_path.is_file() and not options.benchmark_ai:
                 prior = read(plan_path)
                 same_span = all(prior[k]==ai[k] for k in ("first","frames","source","fps"))
                 edited = (frame_count(prior)<prior["frames"] or any(
@@ -175,11 +179,13 @@ def run(source, options):
 
                         plan = {**ai,"entries":preserve_edits(prior,ai)}
             qc = timed(timings,"qc_final",lambda:audit(plan,tracks,repair=False))
-            save(work/"qc_report.json",QCReport.model_validate(qc).model_dump(mode="json"))
-            save(work/"reframe_plan_ai.json",ai)
-            save(plan_path,plan)
             if options.benchmark_ai:
-                plan = ai
+                save(work/"qc_report_ai_candidate.json",QCReport.model_validate(qc).model_dump(mode="json"))
+                save(work/"reframe_plan_ai_candidate.json",ai)
+            else:
+                save(work/"qc_report.json",QCReport.model_validate(qc).model_dump(mode="json"))
+                save(work/"reframe_plan_ai.json",ai)
+                save(plan_path,plan)
         timings["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated()/2**20,1)
         timings["peak_device_mib"] = peak_device(work)
     flags = [entry for entry in plan["entries"] if entry["needs_review"]]
@@ -198,7 +204,7 @@ def run(source, options):
         report["shot_decode"] = plan.get("shot_decode")
         report["shot_decode_seconds"] = plan.get("shot_decode_seconds")
         report["proxy_decode"] = plan.get("proxy_decode")
-        if (work/"qc_report.json").is_file():
+        if options.benchmark_ai or (work/"qc_report.json").is_file():
             if options.benchmark_ai:
                 from pipeline.qc import timeline_report
 
@@ -211,22 +217,28 @@ def run(source, options):
         report["vlm_critique"] = plan.get("vlm_critique")
     if not options.analyze_only:
         from pipeline.export_size import estimate
-        from pipeline.render import render
+        from pipeline.render import export_filename, export_target, render
 
         suffix = "_benchmark" if options.benchmark_ai else ""
         output = work / (f"vertical_v{version}{suffix}.mp4" if version>=2 else "vertical.mp4")
+        if options.output:
+            output = export_target(work,export_filename(options.output))
+            if output.is_dir() or output.is_symlink():
+                raise ValueError("Choose a filename that does not point to a folder or link.")
+            if output.exists() and not options.overwrite:
+                raise FileExistsError(f"{output.name} already exists. Use a new name or explicitly pass --overwrite.")
         quality = "lossless" if options.lossless else options.quality
         prediction = estimate(plan,quality,options.normalize_audio,options.sharpen_zoom)
         capture = gpu_samples(work,append=True) if version>=5 else nullcontext()
         with capture:
             def export():
                 backend = render(plan,output,options.normalize_audio,quality=quality,
-                                 sharpen_zoom=options.sharpen_zoom)
+                                 sharpen_zoom=options.sharpen_zoom,overwrite=not options.output or options.overwrite)
                 stat = output.stat()
                 return {"backend":backend,"bytes":stat.st_size,"mtime_ns":stat.st_mtime_ns}
 
             if checkpoint:
-                hasher = sha256(json.dumps([plan,quality,options.normalize_audio,options.sharpen_zoom,suffix],
+                hasher = sha256(json.dumps([plan,quality,options.normalize_audio,options.sharpen_zoom,output.name],
                                            sort_keys=True).encode())
                 for module in ("render.py","nvenc.py","geometry.py"):
                     hasher.update((Path("pipeline")/module).read_bytes())
@@ -252,7 +264,9 @@ def run(source, options):
         report = RunReport.model_validate(report).model_dump(mode="json")
     print(json.dumps(report, indent=2), flush=True)
     suffix = "_benchmark" if options.benchmark_ai else ""
-    save(work / (f"run_report_v{version}{suffix}.json" if version>=2 else "run_report.json"), report)
+    name = (f"{output.stem}_report.json" if options.output else
+            f"run_report_v{version}{suffix}.json" if version>=2 else "run_report.json")
+    save(work/name,report)
     return report
 
 
@@ -266,6 +280,8 @@ def main():
     parser.add_argument("--normalize-audio",action="store_true",help="Encode normalized AAC at -16 LUFS")
     parser.add_argument("--quality",choices=("mezzanine","high"),default="mezzanine")
     parser.add_argument("--lossless",action="store_true",help="Export literal lossless RGB H.264")
+    parser.add_argument("--output",help="Custom MP4 filename in the project's work directory")
+    parser.add_argument("--overwrite",action="store_true",help="Allow overwriting a named export")
     parser.add_argument("--style",choices=STYLES,default="cinema_balanced")
     parser.add_argument("--sharpen-zoom",action="store_true",help="Apply luma detail recovery to zoomed and 720p shots")
     parser.add_argument("--resume",action=argparse.BooleanOptionalAction,default=True,
@@ -294,8 +310,10 @@ def main():
         parser.error("The existing plan defines the time range")
     if options.workers_io<1:
         parser.error("--workers-io must be positive")
-    if options.benchmark_ai and (options.render_only or options.analyze_only or options.serve_ui or options.studio):
+    if options.benchmark_ai and (options.render_only or options.analyze_only or options.serve_ui or options.studio or options.replace_baseline):
         parser.error("--benchmark-ai requires analysis and export")
+    if options.output and (options.analyze_only or options.serve_ui or options.studio):
+        parser.error("--output requires an export")
     if (options.render_only or options.serve_ui or options.studio) and (options.force_reanalyze or options.clean_cache):
         parser.error("Cache regeneration requires analysis")
     try:

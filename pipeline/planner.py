@@ -4,10 +4,13 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy import sparse
-from scipy.optimize import linprog
+from scipy.optimize import linprog, minimize
+from scipy.signal import savgol_filter
+from scipy.sparse.linalg import spsolve
 
 from .subjects import candidate_groups, choose, rank
 from .geometry import active_rect
+from .split_framing import divergence, isolate_tracks
 from .text_guard import confirmed_wide_text
 
 
@@ -171,49 +174,95 @@ def speaker_segments(shot, first_key, groups, fps, ratio, voiced, style):
 
 
 def dense_frames(start,end,fps,*,interactive=False):
-    if interactive:
-        count = max(2,round((end-start)*5.5/fps)+1)
-        return np.unique(np.rint(np.linspace(start,end,count)).astype(int))
-    step = 2 if end-start>10*fps and fps>15 else 1
-    return np.unique(np.r_[np.arange(start,end+1,step),end])
+    return np.arange(start,end+1)
 
 
-def subject_path(shot, key, group, frames):
-    indexed = {d["frame"]:d for d in group}
-    original = sorted(indexed)
-    if not original:
+def smooth_samples(values, rate, seconds=.24):
+    window = min(len(values)//2*2-1, max(5,(round(rate*seconds)//2)*2+1))
+    return savgol_filter(values,window,2,axis=0) if window>=5 else values.copy()
+
+
+def smooth_pan(target,bounds,rate,velocity,*,reference=None,strength=1.):
+    """Fit position, acceleration and jerk together with a soft speed ceiling."""
+    n = len(target)
+    lower,upper = bounds.T
+    if n<3 or np.max(upper-lower)<1e-8:
+        return np.clip(target,lower,upper)
+    diff = sparse.diags((-np.ones(n-1),np.ones(n-1)),(0,1),shape=(n-1,n),format="csr")
+    accel = diff[1:]-diff[:-1]
+    jerk = accel[1:]-accel[:-1]
+    fidelity = sparse.eye(n,format="csr")
+    hessian = fidelity + strength*((.14*rate)**4*(accel.T@accel)+(.085*rate)**6*(jerk.T@jerk))
+    # A fast or close subject gets headroom based on its measured motion.
+    ref = target if reference is None else reference
+    motion = np.diff(smooth_samples(ref,rate))*rate
+    speed = np.abs(motion)
+    cap = np.minimum(2.,np.maximum(velocity,1.35*smooth_samples(speed,rate)+.10))/rate
+    direction = np.zeros(n-1)
+    sustained = np.where(speed>.045,np.sign(motion),0)
+    changes = np.r_[0,np.flatnonzero(np.diff(sustained))+1,n-1]
+    for start,stop in pairwise(changes):
+        if stop-start>=round(.24*rate) and abs(ref[stop]-ref[start])>=.025:
+            direction[start:stop] = sustained[start]
+    min_step = .026/rate
+    unconstrained = spsolve(hessian.tocsc(),target)
+    slope = diff@unconstrained
+    if (np.all(unconstrained>=lower) and np.all(unconstrained<=upper)
+            and np.all(np.abs(slope)<=cap)
+            and np.all((direction==0)|(slope*direction>=min_step))):
+        return unconstrained
+
+    penalty = (.20*rate)**2
+    glide_penalty = (2.0*rate)**2
+    def objective(x):
+        slope = diff@x
+        excess = np.maximum(0,np.abs(slope)-cap)*np.sign(slope)
+        braking = np.maximum(0,min_step-slope*direction)*np.abs(direction)
+        gradient = hessian@x-target
+        return (.5*x@(gradient-target)+.5*penalty*(excess@excess)+.5*glide_penalty*(braking@braking),
+                gradient+diff.T@(penalty*excess-glide_penalty*braking*direction))
+
+    result = minimize(objective,np.clip(unconstrained,lower,upper),jac=True,method="L-BFGS-B",
+                      bounds=list(zip(lower,upper)),options={"maxiter":120,"ftol":1e-11})
+    return np.clip(result.x,lower,upper)
+
+
+def subject_path(shot, key, group, frames, fps=30.):
+    observations = sorted({d["frame"]:d for d in group}.values(),key=lambda d:d["frame"])
+    if not observations:
         return None
-    dense = shot.get("point_track") or {}
-    if dense.get("subject")==list(key or ()):
-        # Prefer detector boxes near observations, and use the tracked grid to
-        # bridge detector dropouts and provide sub-sample motion.
-        for point in dense["samples"]:
-            frame = point["frame"]
-            if frame in indexed:
-                continue
-            prior = min(original,key=lambda t:abs(t-frame))
-            ref = indexed[prior]
-            if point["visibility"]>=.22 or abs(prior-frame)<=max(12,len(frames)//2):
-                indexed[frame] = {**ref,**point,"eye_x":point["x"]+
-                    ref.get("eye_x",ref["x"])-ref["x"],"eye_y":point["y"]+
-                    ref.get("eye_y",ref["y"])-ref["y"]}
-    time = sorted(indexed)
-    def values(field, fallback):
+    time = [d["frame"] for d in observations]
+    def sample(field):
+        return np.interp(frames,time,[d[field] for d in observations])
+
+    xy = np.column_stack([sample("x"),sample("y")])
+    width,height = sample("w"),sample("h")
+    offsets = []
+    for axis,field in enumerate(("x","y")):
         values = []
-        for t in time:
-            row = indexed[t]
-            points = row.get("landmarks")
-            if field in {"eye_x","eye_y"} and points:
-                axis = 0 if field=="eye_x" else 1
-                offset = row.get(field,row[fallback])
-                values.append((points[0][axis]+points[1][axis])/2 if "visibility" not in row else offset)
-            else:
-                values.append(row.get(field,row[fallback]))
-        return np.interp(frames,time,values)
-    xy = np.column_stack([values("x","x"),values("y","y")])
-    eyes = np.column_stack([values("eye_x","x"),values("eye_y","y")])
-    width,height = values("w","w"),values("h","h")
-    return xy,eyes,width,height
+        for d in observations:
+            points = d.get("landmarks")
+            eye = (points[0][axis]+points[1][axis])/2 if points else d.get("eye_"+field,d[field])
+            values.append(eye-d[field])
+        offsets.append(np.interp(frames,time,values))
+    dense = shot.get("point_track") or {}
+    support = [p for p in dense.get("samples",[]) if p["visibility"]>=.22]
+    if dense.get("subject")==list(key or ()) and len(support)>=3:
+        support = sorted(support,key=lambda p:p["frame"])
+        times = [p["frame"] for p in support]
+        covered = [d for d in observations if times[0]<=d["frame"]<=times[-1]]
+        if covered:
+            anchors = [d["frame"] for d in covered]
+            confidence = np.interp(frames,times,[p["visibility"] for p in support],left=0,right=0)
+            for axis,field in enumerate(("x","y")):
+                values = [p[field] for p in support]
+                bias = np.array([d[field] for d in covered])-np.interp(anchors,times,values)
+                bias = smooth_samples(bias,min(fps,len(anchors)*fps/max(1,anchors[-1]-anchors[0])),.50)
+                track = np.interp(frames,times,values)+np.interp(frames,anchors,bias)
+                xy[:,axis] += .75*confidence*np.clip(track-xy[:,axis],-.12,.12)
+    rate = (len(frames)-1)*fps/max(1,frames[-1]-frames[0]) if len(frames)>1 else fps
+    xy = np.clip(smooth_samples(xy,rate),0,1)
+    return xy,xy+smooth_samples(np.column_stack(offsets),rate),width,height
 
 
 def occupancy(xy,width,height,path,ratio):
@@ -229,11 +278,11 @@ def occupancy(xy,width,height,path,ratio):
 
 
 def solve_path(frames, target, width, height, zoom_target, ratio, fps, style,
-               *, anchor=None, gaze=0., click=False, follow=True, x_hint=None, body=None):
+               *, anchor=None, gaze=0., click=False, follow=True, x_hint=None, body=None,max_zoom=None):
     profile = STYLES[style]
     rate = ((len(frames)-1)*fps/max(1,frames[-1]-frames[0])) if len(frames)>1 else fps
     # Solve scale first so actual crop half-extents constrain both translation axes.
-    z_bounds = np.tile([1.,profile.zoom],(len(frames),1))
+    z_bounds = np.tile([1.,max_zoom or profile.zoom],(len(frames),1))
     zoom = camera_path(zoom_target,z_bounds,rate,.16,profile.smooth,acceleration=1.)
     half = np.column_stack([ratio/zoom,1/zoom])/2
     aim = target.copy()
@@ -268,8 +317,11 @@ def solve_path(frames, target, width, height, zoom_target, ratio, fps, style,
         # small secondary L1 term via the initial static intersection.
         lower = max(lo.max(),float(np.max(desired-deadzone)))
         upper = min(hi.min(),float(np.min(desired+deadzone)))
-        if lower<=upper and not click and soft is None:
+        stationary = np.ptp(target[:,axis])<=.055 if axis==0 else np.ptp(target[:,axis])<=.035
+        if lower<=upper and stationary:
             solved = np.full(len(frames),np.clip(np.median(desired),lower,upper))
+        elif axis==0:
+            solved = smooth_pan(desired,bounds,rate,cap,reference=target[:,axis])
         else:
             solved = camera_path(desired,bounds,rate,cap,profile.smooth,deadzone=deadzone,
                                  acceleration=accel,soft_bounds=soft)
@@ -282,13 +334,13 @@ def solve_path(frames, target, width, height, zoom_target, ratio, fps, style,
     return path,occupancy(target,width,height,path,ratio)
 
 
-def write_path(entry, frames, path, *, force_keys=False):
+def write_path(entry, frames, path, *, force_keys=False, preserve_motion=False):
     entry.update(zip(("x","y","zoom"),map(float,path[0])))
     if not force_keys and np.max(np.ptp(path,axis=0))<.003:
         entry.update(interpolation="static")
         entry["keyframes"] = []
         return
-    if not force_keys and len(frames)>2:
+    if not force_keys and not preserve_motion and len(frames)>2:
         ends = {0,len(frames)-1}
         intervals = [(0,len(frames)-1)]
         while intervals:
@@ -304,8 +356,9 @@ def write_path(entry, frames, path, *, force_keys=False):
                 intervals.extend([(left,pivot),(pivot,right)])
         keys = sorted(ends)
         frames,path = frames[keys],path[keys]
+    start,end = entry.get("start",frames[0]),entry.get("end",frames[-1])
     entry.update(interpolation="linear",keyframes=[
-        dict(t_norm=float((frame-entry["start"])/max(1,entry["end"]-entry["start"])),
+        dict(t_norm=float((frame-start)/max(1,end-start)),
              x=float(x),y=float(y),zoom=float(zoom)) for frame,(x,y,zoom) in zip(frames,path)])
 
 
@@ -314,12 +367,12 @@ def solve_entry(entry, shot, group, ratio, fps, style, correction=None, *, frame
     if frames is None:
         frames = dense_frames(start,end,fps)
     key = entry.get("selected_track")
-    geometry = subject_path(shot,key,group,frames)
+    geometry = subject_path(shot,key,group,frames,fps)
     pair = entry.get("two_shot_tracks")
     body = None
     if pair:
         groups = candidate_groups(shot)
-        pair_paths = [subject_path(shot,("faces",ident),groups[("faces",ident)],frames) for ident in pair]
+        pair_paths = [subject_path(shot,("faces",ident),groups[("faces",ident)],frames,fps) for ident in pair]
         minimum = np.min([xy-np.column_stack([w,h])/2 for xy,_,w,h in pair_paths],axis=0)
         maximum = np.max([xy+np.column_stack([w,h])/2 for xy,_,w,h in pair_paths],axis=0)
         width,height = (maximum-minimum).T
@@ -389,10 +442,10 @@ def solve_entry(entry, shot, group, ratio, fps, style, correction=None, *, frame
     elif geometry is not None and travel<.08 and not correction:
         zoom[:] = np.median(zoom)
     if correction.get("zoom") is not None:
-        zoom[:] = np.clip(correction["zoom"],1.,STYLES[style].zoom)
+        zoom[:] = np.clip(correction["zoom"],1.,correction.get("max_zoom") or STYLES[style].zoom)
     path,_ = solve_path(frames,target,width,height,zoom,ratio,fps,style,
                         anchor=eye,gaze=gaze_value,follow=correction.get("follow_mode")!="static",
-                        x_hint=correction.get("target_x"),body=body)
+                        x_hint=correction.get("target_x"),body=body,max_zoom=correction.get("max_zoom"))
     if geometry is not None and key and key[0]=="faces":
         half = ratio/(2*path[:,2])
         margin = np.minimum(width/2+.003,half)
@@ -403,18 +456,18 @@ def solve_entry(entry, shot, group, ratio, fps, style, correction=None, *, frame
             loss = np.maximum(0,(right-left)/2-half)
             # Balance any unavoidable shoulder loss within the face-safe window.
             aim = np.clip(midpoint,low,high)
-            low = np.maximum(low,np.minimum(aim,np.clip(right-half-loss,half,1-half)))
-            high = np.minimum(high,np.maximum(aim,np.clip(left+half+loss,half,1-half)))
-            path[:,0] = aim
-        if low.max()<=high.min() and not correction:
+            if travel<.055:
+                low = np.maximum(low,np.minimum(aim,np.clip(right-half-loss,half,1-half)))
+                high = np.minimum(high,np.maximum(aim,np.clip(left+half+loss,half,1-half)))
+            path[:,0] = np.clip(.65*path[:,0]+.35*smooth_samples(aim,fps),low,high)
+        if low.max()<=high.min() and travel<=.065 and not correction:
             path[:,0] = np.clip(np.median(path[:,0]),low.max(),high.min())
         elif (low<=high).all():
-            bounded = camera_path(path[:,0],np.column_stack([low,high]),fps,STYLES[style].pan,
-                                  STYLES[style].smooth,acceleration=STYLES[style].accel)
-            path[:,0] = bounded if bounded is not None else np.clip(path[:,0],low,high)
+            path[:,0] = smooth_pan(path[:,0],np.column_stack([low,high]),fps,
+                                   STYLES[style].pan,reference=target[:,0])
     if correction.get("follow_mode")=="static":
         path[:] = path[len(path)//2]
-    write_path(entry,frames,path)
+    write_path(entry,frames,path,preserve_motion=True)
 
 
 def full_width_reason(shot, ratio):
@@ -441,41 +494,133 @@ def full_width_reason(shot, ratio):
     return None
 
 
+def blocking_beats(shot,groups,selected,ratio,fps):
+    """Allow a new composition when staging changes without a speaker turn."""
+    direction = shot.get("direction") or {}
+    if (shot.get("grammar")!="TWO_SHOT_FACING" or direction.get("shot_intent")!="silent_reaction"
+            or shot.get("transcript")):
+        return None
+    first,last = shot["start"],shot["end"]
+    hold = round(.8*fps)
+    if last-first+1<hold*2:
+        return None
+    faces = sorted((k for k in groups if k[0]=="faces"),key=lambda k:len(groups[k]),reverse=True)[:2]
+    if len(faces)!=2:
+        return None
+    a,b = (groups[k] for k in faces)
+    frames = np.arange(first,last+1)
+    if max(a[0]["frame"],b[0]["frame"])<=first+round(.2*fps):
+        left,_,lw,_ = subject_path(shot,faces[0],a,frames,fps)
+        right,_,rw,_ = subject_path(shot,faces[1],b,frames,fps)
+        span = abs(left[:,0]-right[:,0])+(lw+rw)/2
+        # Leave room outside the faces for shoulders. Only consolidate after
+        # both actors fit for a complete beat and stay together to the cut.
+        if np.median(span[:hold])>ratio*.90 and (span[-hold:]<=ratio*.79).all():
+            wide = np.flatnonzero(span>ratio*.79)
+            start = max(hold,1+int(wide[-1])) if len(wide) else hold
+            if start<=len(frames)-hold:
+                return [(first,selected),(first+start,("two_shot",faces[0][1],faces[1][1]))]
+        return None
+    people = [g for k,g in groups.items() if k[0]=="objects" and g[0].get("class_id")==0
+              and g[0]["frame"]<=first+4 and len(g)>=8]
+    animals = [g for k,g in groups.items() if k[0]=="objects" and g[0].get("class_id") in {17,18,19}
+               and g[0]["frame"]<=first+4 and len(g)>=8]
+    if direction.get("narrative_object","").casefold()!="horse" or len(people)<2 or not animals:
+        return None
+    people.sort(key=len,reverse=True)
+    group = [*people[:2],max(animals,key=len)]
+    probes = np.linspace(first,first+hold-1,7)
+    wide = 0
+    for f in probes:
+        samples = [min(g,key=lambda d:abs(d["frame"]-f)) for g in group]
+        if (max(abs(d["frame"]-f) for d in samples)<=4 and max(d["h"] for d in samples[:2])<.40 and
+                max(d["x"]+d["w"]/2 for d in samples)-min(d["x"]-d["w"]/2 for d in samples)>1.20*ratio):
+            wide += 1
+    if wide>=6:
+        cut = min(max(first+hold,min(g[0]["frame"] for g in (a,b))),first+round(1.2*fps))
+        return [(first,("context_wide",)),(cut,selected)]
+    return None
+
+
+def write_isolated_panels(entry,tracks,frames,paths,*,context=None,context_panel=None):
+    def subject_ref(key):
+        return dict(kind=key[0],track_id=key[1])
+
+    evidence = dict(zip(("top_track","bottom_track"),map(subject_ref,tracks)))
+    if context:
+        evidence.update(context=subject_ref(context),context_panel=context_panel)
+    entry.update(mode="split_stack",split_kind="same_shot",panel_isolation=evidence)
+    for field,path in zip(("top_box","bottom_box"),paths):
+        entry[field] = {}
+        write_path(entry[field],frames,path,force_keys=bool(np.any(np.ptp(path,axis=0)>1e-8)))
+
+
+def preserve_facing_pair(shot,pair,voiced):
+    intent = (shot.get("direction") or {}).get("shot_intent")
+    if intent in {"silent_reaction","group_wide","establishing_wide"} or shot.get("has_voiceover"):
+        return True
+    speaking_cast = any(span.get("cast_id") in pair["cast_ids"] for span in shot.get("audio_speakers",[]))
+    sound_in_shot = any(start<=shot["end"] and stop>shot["start"] for start,stop in voiced)
+    return not (speaking_cast or pair["visible_speech"] and (sound_in_shot or shot.get("transcript")))
+
+
 def plan(tracks, style="cinema_balanced"):
-    from .scene_graph import build_scene_graph
+    from .scene_graph import build_scene_graph, facing_pair
     from .editorial import assemble, ledger
+    from .qc import apply_tags
 
     if "scene_graph" not in tracks:
         build_scene_graph(tracks)
     entries = []
     fps = float(Fraction(tracks["fps"]))
+    voiced = tracks.get("vocal_intervals",[])
     for sid,shot in enumerate(tracks["shots"]):
+        node = tracks["scene_graph"]["nodes"][sid]
         _,_,width,height = active_rect(tracks,shot)
         ratio = height*9/16/width
         first,last = shot["start"],shot["end"]
         decision = shot.get("direction") or {}
-        selected,group = choose(shot)
+        selected,_ = choose(shot)
+        has_wide_text = confirmed_wide_text(shot)
         fit_reason = full_width_reason(shot, ratio)
         mode = "blur_fit" if fit_reason else "crop"
         groups = candidate_groups(shot)
         points = [(first,selected)]
-        if mode=="crop" and not shot.get("grammar","").startswith("OTS_") and decision.get("shot_intent") not in {"title_or_text","action_focus"}:
-            points = speaker_segments(shot,selected,groups,fps,ratio,tracks.get("vocal_intervals",[]),
-                                      STYLES[style])
+        blocking = None
+        beat = divergence(shot,groups,width,height,fps) if not has_wide_text else None
+        standoff = None if beat or has_wide_text else (
+            node.get("facing_pair") or facing_pair(shot,node,min(1.,ratio),fps))
+        if standoff and not preserve_facing_pair(shot,standoff,voiced):
+            standoff = None
+        if beat:
+            points = [(first,beat.tracks[0]),(beat.start,beat.tracks[0])]
+            if beat.end<last:
+                remaining = {k:[d for d in g if d["frame"]>beat.end] for k,g in groups.items()}
+                tail = max((k for k,g in remaining.items() if len(g)>=2),
+                           key=lambda k:rank(shot,k,remaining[k]),default=None)
+                points.append((beat.end+1,beat.context if remaining.get(beat.context) else tail))
+        elif standoff:
+            points = [(first,None)]
+        elif mode=="crop" and not shot.get("grammar","").startswith("OTS_") and decision.get("shot_intent") not in {"title_or_text","action_focus"}:
+            blocking = blocking_beats(shot,groups,selected,ratio,fps)
+            points = blocking or speaker_segments(shot,selected,groups,fps,ratio,voiced,STYLES[style])
         points.append((last+1,None))
         for (start,key),(stop,_) in pairwise(points):
             state = key[0] if key else None
             pair = list(key[1:]) if state=="two_shot" else None
+            context = state=="context_wide"
+            if context:
+                key=None
             if pair:
                 key = ("faces",pair[0])
             chosen = [d for d in groups.get(key,[]) if start<=d["frame"]<stop]
             gaze = decision.get("gaze_direction","center") if key==selected else "center"
-            layout = mode
+            layout = "blur_fit" if context else mode
             entry = dict(id=len(entries),shot_id=sid,start=start,end=stop-1,
                          source="ai",mode=layout,x=.5,y=.5,zoom=1.,interpolation="static",
                          real_cut=start==first,approved=False,needs_review=False,flag_reason=None,
                          direction=decision,selected_track=list(key) if key else None,
-                         gaze_direction=gaze,has_wide_text=confirmed_wide_text(shot))
+                         gaze_direction=gaze,has_wide_text=has_wide_text)
             if pair:
                 entry.update(two_shot_tracks=pair,framing_state="TWO_SHOT_MID")
             entry["narrative_beat"] = decision.get("narrative_beat") or (
@@ -483,22 +628,71 @@ def plan(tracks, style="cinema_balanced"):
                 "The shot shows a speaking turn." if chosen and shot.get("transcript") else
                 "The shot holds on the visible subject." if chosen else "The shot establishes the scene.")
             entry["framing_rationale"] = (
+                "Hold the brief establishing view so both people and the horse share the frame." if context else
                 fit_reason if layout=="blur_fit" else
                 "Keep both subjects in one frame through the exchange." if pair else
                 decision.get("framing_rationale") or "Follow the selected subject with room for head and shoulders.")
             entry["risk_note"] = None
-            if start!=first and layout=="crop" and not pair:
+            if blocking and start!=first and not pair:
+                entry["framing_rationale"] = "Cut from the establishing view to the readable reaction."
+                entry["editorial_cut_reason"] = "The establishing view gives way to the nearer reaction."
+                entry["framing_state"] = "CONTEXT_TO_REACTION"
+            elif blocking and start!=first:
+                entry["editorial_cut_reason"] = "Both actors now fit in one portrait as their blocking converges."
+            elif start!=first and layout=="crop" and not pair:
                 entry["framing_rationale"] = (
                     "Cut to the active speaker near the turn and hold the new framing through the line.")
+            if (shot.get("grammar")=="WIDE_ACTION" and decision.get("narrative_object","").casefold()=="horse"
+                    and chosen and chosen[0].get("class_id")==0):
+                entry["framing_rationale"] = "Follow the moving people while the horse holds its position."
             if "active_rect" in shot:
                 entry["active_rect"] = shot["active_rect"]
             for field in ("scene_id","transcript","audio_speakers","transition_in","transition_span"):
                 if shot.get(field):
                     entry[field] = shot[field]
-            if layout=="crop":
+            if standoff:
+                frames = np.arange(start,stop)
+                paths = (isolate_tracks(groups,standoff["tracks"],frames,width,height,fps)
+                         if standoff["expression_scale"] else None)
+                span = standoff["center_span"]
+                aperture = standoff["portrait_width"]
+                rationale = (f"Preserve both facing actors with their centers {span:.2f} of the frame width apart. "
+                             f"A single 9:16 crop spans {aperture:.4f} of the frame and would exclude one actor.")
+                entry.update(mode="blur_fit",framing_state="FACING_STANDOFF",
+                             facing_pair=standoff,narrative_beat="Both actors hold the face-off together.")
+                if paths is not None:
+                    write_isolated_panels(entry,standoff["tracks"],frames,paths)
+                    rationale += " Isolate the left actor in Top A and the right actor in Bottom B to keep both expressions visible."
+                elif standoff["expression_scale"]:
+                    rationale += " Retain the full width because tracked isolation is unreliable over the complete shot."
+                else:
+                    rationale += " Retain their body language, eyelines, and the distance between them in one frame."
+                entry["framing_rationale"] = rationale
+            elif beat and start==first:
+                entry.update(mode="crop",framing_state="DIVERGENCE_SHARED",
+                             narrative_beat="Both subjects share a portrait frame before separating.",
+                             framing_rationale="Hold both tracked subjects in a full-bleed 1.00x portrait while their paths share the frame, then lead into the separation.")
+                write_path(entry,np.arange(start,stop),beat.shared,preserve_motion=True)
+            elif beat and start==beat.start:
+                side = ("top","bottom")[beat.context_panel] if beat.context else None
+                write_isolated_panels(entry,beat.tracks,np.arange(start,stop),(beat.top,beat.bottom),
+                                      context=beat.context,context_panel=side)
+                entry.update(framing_state="DIVERGENCE_SPLIT",
+                             narrative_beat="The two subjects separate, with each path visible.",
+                             framing_rationale="Keep each diverging subject in its own panel with room for the full body.",
+                             editorial_cut_reason=f"Sustained divergence permits two isolated panels at source frame {start}.")
+                if beat.context:
+                    entry["framing_rationale"] += f" Keep the {beat.context_name} with the {side} subject."
+            elif beat:
+                entry.update(mode="crop",framing_state="DIVERGENCE_RELEASE",
+                             narrative_beat=f"The {beat.context_name} remains after the subjects separate." if key==beat.context and key else
+                             "The separated two-subject beat ends.",
+                             framing_rationale="Return to a single full-bleed crop when both subjects are no longer supported as a separated pair.",
+                             editorial_cut_reason=f"End the split at source frame {start} as the two-subject beat ends.")
+                solve_entry(entry,shot,chosen,ratio,fps,style,{"zoom":1.})
+            elif layout=="crop":
                 solve_entry(entry,shot,chosen,ratio,fps,style)
-            ledger(entry,shot,tracks["scene_graph"]["nodes"][sid])
-            from .qc import apply_tags
+            ledger(entry,shot,node)
             apply_tags(entry,[])
             entries.append(entry)
     return {**{key:value for key,value in tracks.items() if key!="shots"},

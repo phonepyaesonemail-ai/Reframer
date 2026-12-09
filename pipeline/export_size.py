@@ -28,8 +28,8 @@ def estimate(plan, quality="mezzanine", normalize_audio=False, sharpen_zoom=Fals
             weights["detail"] += share
     complexity = (1+min(.28,weights["pan"]*1.4)-.24*weights["blur_fit"]+
                   .22*weights["split_stack"]-.04*weights["zoom"]+.09*weights["detail"])
-    # Typical 1080x1920 rates, calibrated against the local encoder's CQ18 run.
-    bit_rate = {"mezzanine":14_200_000,"high":19_500_000,"lossless":104_000_000}[quality]
+    # The RGB QP 0 rate comes from the full edited 120-second Studio render.
+    bit_rate = {"mezzanine":14_200_000,"high":19_500_000,"lossless":270_000_000}[quality]
     bit_rate *= (fps/30)**.75*complexity
     audio = 0
     if plan.get("audio"):
@@ -38,7 +38,7 @@ def estimate(plan, quality="mezzanine", normalize_audio=False, sharpen_zoom=Fals
             audio = next((int(s.get("bit_rate") or 0) for s in streams(plan["source"])
                           if s["codec_type"]=="audio"),0) or 192_000
     size = (bit_rate+audio)*duration/8
-    spread = .28 if quality=="lossless" else .20
+    spread = .35 if quality=="lossless" else .20
     return {"bytes":round(size),"low_bytes":round(size*(1-spread)),
             "high_bytes":round(size*(1+spread)),"duration":duration,"audio_bitrate":audio}
 

@@ -33,7 +33,7 @@ export default function ShotQueuePanel() {
     <div className="filter-row" aria-label="Shot filters"><ListFilter size={13}/>
       {filters.map(f=><button key={f} aria-pressed={filter===f} className={`filter-${f} ${filter===f?'selected':''}`}
         onClick={()=>{useStudio.setState({filter:f===filter?'':f});if(list.current)list.current.scrollTop=0}}>
-        {words(f)}</button>)}</div>
+        {f==='ZOOM_FRAMING'?'Zoom Framing':words(f)}</button>)}</div>
     <div className="queue-list" ref={list} onScroll={e=>setScroll(e.currentTarget.scrollTop)}>
       {!rows.length?<div className="empty">No shots match this filter.</div>:<div style={{height:rows.length*ROW,position:'relative'}}>
         {rows.slice(first,end).map(({e,i},offset)=><button className={`shot-card ${e.id===selected?'current':''}`}
@@ -41,7 +41,9 @@ export default function ShotQueuePanel() {
           {proxy==='ready'?<img src={projectUrl(`/api/thumbs/${e.id}?clip=${e.start}-${e.end}`)} alt="" loading="lazy"/>:<span className="thumb-placeholder"><Clapperboard size={17}/></span>}
           <span className="shot-details">
             <span className="shot-line"><b>#{String(i+1).padStart(2,'0')}</b><span className="time">{timecode(e.start,fps)}</span><span className={`badge ${e.mode}`}>{layoutName[e.mode]}</span>{e.approved&&<Check className="green" size={13}/>}</span>
-            <span className="shot-line"><span className="intent">{words(e.direction?.shot_intent)||'Shot'}</span><span className="muted">{((e.end-e.start+1)/fps).toFixed(1)}s</span></span>
+            <span className="shot-line"><span className="intent">{words(e.direction?.shot_intent)||'Shot'}</span>
+              {e.qc_flags?.includes('ZOOM_FRAMING')&&<span className="badge zoom-framing">Zoom Framing</span>}
+              <span className="muted">{((e.end-e.start+1)/fps).toFixed(1)}s</span></span>
             <span className="shot-line"><span className={e.needs_review?'warn':'muted'}>{words(e.flag_reason)|| (e.approved?'Approved':e.source==='manual_ui'?'Manual edit':'QC '+(e.qc_score??'—'))}</span>{e.flag_reason&&<span className="muted">QC {e.qc_score??'—'}</span>}</span>
           </span>
         </button>)}

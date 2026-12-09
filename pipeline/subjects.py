@@ -41,6 +41,19 @@ def choose(shot):
     labels = shot.get("direction_subjects",{})
     ref = labels.get(selected) or labels.get(str(selected))
     key = (ref["kind"],ref["track_id"]) if ref else None
+    group = groups.get(key,[])
+    if (group and key[0]=="objects" and group[0].get("class_id") in {17,18,19}
+            and shot.get("grammar")=="WIDE_ACTION"):
+        def travel(track):
+            x = sorted(d["x"] for d in track)
+            edge = len(x)//10
+            return x[-1-edge]-x[edge]
+
+        people = [(k,g) for k,g in groups.items() if k[0]=="objects" and g[0].get("class_id")==0
+                  and g[0]["frame"]-shot["start"]<=5 and len(g)>=.44*len(group)
+                  and median(d["confidence"] for d in g)>=.55 and travel(g)>.09]
+        if len(people)>=2 and travel(group)<.055:
+            return max(people,key=lambda item:len(item[1])*median(d["h"] for d in item[1]))
     if (decision.get("confidence",0)>=.58 and key in groups
             and (rank(shot,key,groups[key])>=.25 or not any(k[0]=="faces" for k in groups))):
         return key,groups[key]

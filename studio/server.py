@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
 from threading import Event, Lock, Thread
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -12,10 +13,10 @@ from urllib.parse import urlencode, urlsplit
 from urllib.error import URLError
 
 import cv2
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from pipeline.ai_editor import EditUnavailable, HandoffClickTrack, ResidentEditor, execute, fast_path, story_frame
 from pipeline.media import gpu_samples, peak_device, read, save
@@ -23,7 +24,8 @@ from pipeline.export_size import estimate, observed_size
 from pipeline.geometry import compose, recover_detail
 from pipeline.planner import plan as make_plan
 from pipeline.qc import apply_tags, audit, timeline_report, validate_split_stack
-from pipeline.render import RenderCancelled, render, run_ffmpeg, validate
+from pipeline.render import (RenderCancelled, export_filename, export_target, render, run_ffmpeg,
+                             suggest_export_filename, validate)
 from pipeline.schemas import PlanEntry, QCReport, Style, load_tracks, plan_contract
 from pipeline.timeline import source_spans
 from pipeline.video_io import FrameReader, render_source
@@ -40,10 +42,15 @@ class PlanEdit(BaseModel):
     entries: list[PlanEntry]
 
 
+Quality = Literal["mezzanine","high","lossless"]
+
+
 class Export(BaseModel):
-    quality: Literal["mezzanine","high","lossless"] = "mezzanine"
+    quality: Quality = "mezzanine"
     normalize_audio: bool = False
     sharpen_zoom: bool = False
+    filename: str | None = Field(default=None,max_length=512)
+    overwrite: StrictBool = False
 
 
 class TrackObject(BaseModel):
@@ -65,6 +72,7 @@ class AIEdit(BaseModel):
     frame: int
     prompt: str = Field(min_length=1,max_length=600)
     panel: Literal[0,1] = 0
+    request_id: str | None = Field(default=None,max_length=80)
 
 
 class MediaResponse(FileResponse):
@@ -112,6 +120,7 @@ class StudioProject:
         self.tracker = None
         self.gpu = None
         self.editor = None
+        self.ai_phases = {}
         self.closed = Event()
         self.media = {"proxy":"pending","waveform":"pending"}
         self.workers = []
@@ -247,6 +256,12 @@ class StudioProject:
             self.media["waveform"]="error"
             self.media["waveform_error"]=str(exc)
 
+    def export_name(self,quality,filename=None):
+        suggested = suggest_export_filename(self.work,self.source,quality)
+        name = export_filename(filename) if filename is not None else suggested
+        output = export_target(self.work,name)
+        return output, suggested
+
     def start_export(self, options):
         with self.lock:
             if self.job["state"] in {"running","cancelling"}:
@@ -254,21 +269,25 @@ class StudioProject:
             plan=read(self.path)
             try:
                 validate(plan)
+                output,_ = self.export_name(options.quality,options.filename)
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from exc
+            if output.is_dir() or output.is_symlink():
+                raise HTTPException(409,"Choose a filename that does not point to a folder or link.")
+            if output.exists() and not options.overwrite:
+                raise HTTPException(409,f"{output.name} already exists. Choose Next Version or confirm overwrite.")
             self.cancel=Event()
             prediction = self.estimate(plan,options)
             self.job={"state":"running","percent":0,"fps":0,"eta":None,
-                      **options.model_dump(),"estimate":prediction,"revision":revision(plan)}
-            self.background(self.export,plan,options,self.cancel,prediction)
+                      **options.model_dump(),"filename":output.name,"estimate":prediction,"revision":revision(plan)}
+            self.background(self.export,plan,options,self.cancel,prediction,output)
             return dict(self.job)
 
     def estimate(self,plan,options):
         return estimate(plan,options.quality,options.normalize_audio,options.sharpen_zoom)
 
-    def export(self,plan,options,cancel,prediction):
+    def export(self,plan,options,cancel,prediction,output):
         begun=perf_counter()
-        output=self.work/f"vertical_v{plan['version']}.mp4"
         def progress(done,total):
             fps=done/max(.001,perf_counter()-begun)
             with self.lock:
@@ -278,7 +297,12 @@ class StudioProject:
             with self.lock:
                 self.job["estimate"] = observed_size(prediction,done,total,size)
         try:
-            with self.gpu:
+            while not self.gpu.acquire(timeout=.10):
+                if cancel.is_set():
+                    raise RenderCancelled()
+            try:
+                if cancel.is_set():
+                    raise RenderCancelled()
                 self.editor.close()
                 try:
                     self.tracker.begin_export()
@@ -286,11 +310,15 @@ class StudioProject:
                         raise RenderCancelled()
                     with gpu_samples(self.work,filename="studio_export_gpu.csv"):
                         backend = render(plan,output,options.normalize_audio,progress,cancel,options.quality,
-                                         sharpen_zoom=options.sharpen_zoom,observed=observed)
+                                         sharpen_zoom=options.sharpen_zoom,observed=observed,
+                                         overwrite=options.overwrite)
                 finally:
                     self.tracker.end_export()
+            finally:
+                self.gpu.release()
             size = output.stat().st_size
-            status={"state":"complete","percent":100,"eta":0,"output":str(output),"backend":backend,
+            status={"state":"complete","percent":100,"eta":0,"backend":backend,
+                    "output":str(output.absolute()),
                     "peak_device_mib":peak_device(self.work,filename="studio_export_gpu.csv"),
                     "seconds":round(perf_counter()-begun,3),
                     "estimate":{**prediction,"bytes":size,"low_bytes":size,"high_bytes":size,
@@ -306,7 +334,13 @@ class StudioProject:
         with self.lock:
             if self.job["state"]!="complete":
                 raise HTTPException(409,"Complete an export first")
-        os.startfile(str(self.work.resolve()))
+            output = self.job["output"]
+        if not Path(output).is_file():
+            raise HTTPException(404,"The completed export is no longer in its saved location.")
+        try:
+            subprocess.Popen(["explorer.exe","/select,",output])
+        except OSError as exc:
+            raise HTTPException(500,"Windows Explorer could not reveal the export.") from exc
         return {"opened":True}
 
 
@@ -347,6 +381,9 @@ def preserve_edits(previous, fresh):
         if not (entry.get("source")=="manual_ui" or entry.get("approved") or entry.get("manual_flag")):
             continue
         row = dict(entry)
+        if row.get("source")=="manual_ui" or row.get("split_kind")=="cross_shot":
+            manual.append(row)
+            continue
         if fresh["entries"]:
             matched = max(sequential,key=lambda e:
                           min(e["end"],row["end"])-max(e["start"],row["start"]))
@@ -376,8 +413,6 @@ def preserve_edits(previous, fresh):
                                manual_flag=True,risk_note=str(exc))
                     row.pop("top_box",None)
                     row.pop("bottom_box",None)
-            if row.get("source")=="manual_ui" and not blocked_target and "OTS_TARGET_REPAIRED" not in row.get("qc_flags",[]):
-                row["framing_rationale"] = "Preserve the framing selected in Studio."
         manual.append(row)
     occupied = {e["id"] for e in manual}
     next_id = max(occupied,default=-1)+1
@@ -528,11 +563,6 @@ def create_app(path, *, project=None):
                 if e["id"] in ids:
                     raise HTTPException(422,"Shot IDs must be unique")
                 ids.add(e["id"])
-                times=[point["t_norm"] for point in e.get("keyframes",[])]
-                if times!=sorted(set(times)):
-                    raise HTTPException(422,"Keyframe times must be unique and strictly increasing")
-                if e["mode"]=="split_stack" and e.get("split_kind")!="cross_shot" and ("top_box" not in e or "bottom_box" not in e):
-                    raise HTTPException(422,"Manual split-stack requires both boxes")
                 try:
                     validate_split_stack(e,previous)
                     apply_tags(e,e.get("qc_flags",[]))
@@ -589,6 +619,10 @@ def create_app(path, *, project=None):
             new = {**previous,"entries":[new_entry if e["id"]==edit.id else e for e in rows]}
             return {"revision":persist(project,previous,new),"entry":new_entry,"keyframes":keyframes}
 
+    @app.get("/api/shot/ai-edit/status")
+    def ai_edit_status(request_id: str, project: StudioProject = Depends(resolve_project)):
+        return {"phase":project.ai_phases.get(request_id)}
+
     @app.post("/api/shot/ai-edit/preview")
     def ai_edit(edit: AIEdit, project: StudioProject = Depends(resolve_project)):
         started = perf_counter()
@@ -613,6 +647,8 @@ def create_app(path, *, project=None):
             return respond(instruction,handoff="click_track")
 
         if local:
+            if isinstance(command,HandoffClickTrack):
+                return handoff(command.instruction)
             operations = [command]
         else:
             if not project.signals:
@@ -621,15 +657,28 @@ def create_app(path, *, project=None):
             if project.media["proxy"]=="ready":
                 source,origin = project.proxy,project.proxy_origin
             try:
+                def status(phase):
+                    if edit.request_id:
+                        project.ai_phases[edit.request_id] = phase
+                status("Reading shot and subject tracks…")
                 image,context,labels = story_frame(plan,plan["entries"],row,edit.frame,project.signals,
                     lambda frame:project.read_frame(source,frame-origin,"ai-edit"),prompt=edit.prompt,panel=edit.panel)
-                with gpu:
+                status("Waiting for the GPU…")
+                if not gpu.acquire(timeout=6):
+                    raise HTTPException(409,"The GPU is busy. Try the edit again after export or tracking finishes.")
+                try:
                     if project.job["state"] in {"running","cancelling"}:
                         raise HTTPException(409,"Visual AI editing is paused during export")
                     tracker.evict()
-                    decision = editor.complete(project.work,image,context,edit.prompt,labels)
-            except (URLError, OSError, TimeoutError, RuntimeError, ValidationError, KeyError, IndexError) as exc:
-                raise HTTPException(503,f"Visual AI edit unavailable: {exc}") from exc
+                    decision = editor.complete(project.work,image,context,edit.prompt,labels,status)
+                finally:
+                    gpu.release()
+            except (ValidationError, json.JSONDecodeError, KeyError, IndexError) as exc:
+                raise HTTPException(503,"The local AI Director returned an incomplete edit. Try a shorter request.") from exc
+            except (URLError, OSError, TimeoutError, RuntimeError) as exc:
+                raise HTTPException(503,f"Visual AI edit unavailable. {exc}") from exc
+            finally:
+                project.ai_phases.pop(edit.request_id,None)
             operations = decision.operations
             if not operations:
                 choices = decision.clarification_choices
@@ -669,7 +718,7 @@ def create_app(path, *, project=None):
             if edge:
                 merged = merged_entry(a,b,edge,graph["nodes"])
                 merged["source"] = "manual_ui"
-                validate_split_stack(merged,plan)
+                validate_split_stack(merged,plan,automatic=True)
                 return merged
         raise HTTPException(422,"These sequential cuts do not form an available reverse-angle pair")
 
@@ -774,7 +823,18 @@ def create_app(path, *, project=None):
         shot=shots[shot_id]
         return [d for d in shot["faces"] if d["confidence"]>=.38]
 
+    @app.get("/api/export/suggest-name")
+    def export_suggestion(quality: Quality = "mezzanine", filename: str | None = Query(default=None,max_length=512),
+                          project: StudioProject = Depends(resolve_project)):
+        try:
+            output,suggested = project.export_name(quality,filename)
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+        return {"suggested":suggested,"filename":output.name,"exists":os.path.lexists(output),
+                "replaceable":output.is_file() and not output.is_symlink()}
+
     @app.post("/api/export",status_code=202)
+    @app.post("/api/export/start",status_code=202)
     def export(options: Export, project: StudioProject = Depends(resolve_project)):
         return project.start_export(options)
 
@@ -794,7 +854,7 @@ def create_app(path, *, project=None):
     @app.post("/api/os/open-output")
     def open_output(request: Request, project: StudioProject = Depends(resolve_project)):
         if not request.client or request.client.host not in {"127.0.0.1","::1"}:
-            raise HTTPException(403,"Open Folder is available on the Studio PC")
+            raise HTTPException(403,"Reveal in Explorer is available on the Studio PC")
         return project.open_output()
 
     @app.post("/api/export/estimate")

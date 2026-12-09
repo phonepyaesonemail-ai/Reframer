@@ -6,6 +6,9 @@ from statistics import median
 
 import numpy as np
 
+from .geometry import active_rect
+from .split_framing import runs, tracked_bounds
+from .subjects import candidate_groups
 from .text_guard import confirmed_wide_text
 
 
@@ -77,19 +80,61 @@ def summarize(shot):
                 front_count=len(distinct))
 
 
+def facing_pair(shot,node,ratio,fps):
+    """Identify the two sustained foreground actors and measure their separation."""
+    if node["grammar"]!="TWO_SHOT_FACING":
+        return None
+    groups = candidate_groups(shot)
+    frames = np.arange(shot["start"],shot["end"]+1)
+    candidates = {"faces":[],"objects":[]}
+    for subject in node["subjects"]:
+        key = (subject["kind"],subject["id"])
+        group = groups.get(key)
+        if not (group and subject["front"] and not subject["is_ots_occluder"] and subject["h"]>=.035):
+            continue
+        if key[0]=="objects" and sum(d.get("class_id")==0 for d in group)<.6*len(group):
+            continue
+        bounds,visible = tracked_bounds(group,frames,fps)
+        if visible.mean()>=.55:
+            candidates[key[0]].append((subject,bounds,visible))
+    faces = candidates["faces"]
+    pair = faces if len(faces)>=2 else candidates["objects"]
+    if len(pair)!=2:
+        return None
+    pair.sort(key=lambda item:item[0]["x"])
+    (left,a,visible_a),(right,b,visible_b) = pair
+    if left["cast_id"] and left["cast_id"]==right["cast_id"]:
+        return None
+    center_span = (b[:,0]+b[:,2]-a[:,0]-a[:,2])/2
+    extent = b[:,2]-a[:,0]
+    separated = visible_a & visible_b & (center_span>.30) & (extent>ratio)
+    longest = max((end-start for start,end in runs(separated)),default=0)
+    if longest<max(round(.50*fps),np.ceil(.65*len(frames))):
+        return None
+    return dict(tracks=[[s["kind"],s["id"]] for s in (left,right)],
+                center_span=round(float(np.median(center_span[separated])),4),
+                portrait_width=round(ratio,4),
+                expression_scale=bool(faces is pair and min(left["h"],right["h"])>=.15),
+                visible_speech=left["speech"] or right["speech"],
+                cast_ids=[s["cast_id"] for s in (left,right) if s["cast_id"]])
+
+
 def build_scene_graph(tracks):
     shots = tracks["shots"]
     nodes, edges = [], []
+    fps = float(Fraction(tracks["fps"]))
     for i,shot in enumerate(shots):
         shot.setdefault("shot_id",i)
         node = summarize(shot)
+        _,_,w,h = active_rect(tracks,shot)
+        if pair := facing_pair(shot,node,min(1.,h*9/16/w),fps):
+            node["facing_pair"] = pair
         shot["grammar"] = node["grammar"]
         shot["front_count"] = node["front_count"]
         p = node["primary"]
         shot["front_track"] = [p["kind"],p["id"]] if p else None
         shot["reverse_pairs"] = []
         nodes.append(node)
-    fps = float(Fraction(tracks["fps"]))
     for i,(a,b) in enumerate(pairwise(shots)):
         left,right = nodes[i:i+2]
         p,q = left["primary"],right["primary"]

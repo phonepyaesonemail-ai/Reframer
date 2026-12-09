@@ -107,10 +107,10 @@ def main():
             def completed():
                 status = get(base,"/api/export/status")
                 assert status["state"]!="failed",status
-                return status["state"]=="complete"
+                return status if status["state"]=="complete" else None
 
-            until(completed,45)
-            verify_media(folder/"vertical_v6.mp4")
+            status = until(completed,45)
+            verify_media(Path(status["output"]))
     print("Verified shot deletion, restoration, re-plan persistence, and frame-accurate audio/video export.")
 
 

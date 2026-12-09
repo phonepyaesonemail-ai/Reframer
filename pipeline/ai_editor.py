@@ -2,21 +2,24 @@
 import base64
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 import re
 from threading import Timer
 from typing import Literal, NamedTuple
+from urllib.error import HTTPError, URLError
 
 import cv2
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .director import MODEL_NAME, local_server, request
 from .editorial import merged_entry, set_sync, swap_panels
-from .geometry import active_rect, framing_boxes, panel_rect, pose, resolve_panel_frame, scaled_rect
-from .planner import solve_entry, write_path
+from .geometry import active_rect, clamp_pose, framing_boxes, panel_rect, pose, resolve_panel_frame, same_shot_camera, scaled_rect
+from .planner import smooth_pan, solve_entry, subject_path, write_path
 from .qc import apply_tags, measure, validate_split_stack
+from .schemas import MAX_ZOOM
 from .subjects import candidate_groups
 
 
@@ -85,16 +88,47 @@ class EditUnavailable(ValueError):
         self.choices = choices
 
 
+@dataclass(frozen=True)
+class ZoomTo:
+    scale: float
+    panel: str = "active"
+
+
+def requested_zoom(prompt):
+    match = re.search(r"\b(?:zoom\s+to\s+(\d+(?:\.\d+)?)(?:\s*[x×])?|"
+                      r"at\s+(\d+(?:\.\d+)?)\s*[x×])(?!\w|\.\d)",prompt,re.I)
+    return float(match[1] or match[2]) if match else None
+
+
 def fast_path(prompt):
-    command = re.sub(r"[^\w\s]", "", prompt.lower()).strip()
+    if zoom := re.fullmatch(
+            r"(?:please\s+)?zoom\s+to\s+(\d+(?:\.\d+)?)\s*[x×]?"
+            r"(?:\s+(?:on|for)\s+(?:the\s+)?(top|bottom)(?:\s+[ab])?(?:\s+panel)?)?[.!]?",
+            prompt.strip(),re.I):
+        return ZoomTo(float(zoom[1]),(zoom[2] or "active").lower())
+    command = re.sub(r"[^\w\s-]", "", prompt.lower()).replace("-"," ").strip()
     command = " ".join(command.split())
-    command = command.removeprefix("please ").removeprefix("make it ")
-    if command in {"blur fit","blurfit","crop"}:
-        return SetLayout(op="set_layout",mode="crop" if command=="crop" else "blur_fit")
+    command = command.removeprefix("please ").removeprefix("make it ").removesuffix(" please")
+    if command in {"blur fit","blurfit","crop","switch to crop","use blur fit"}:
+        return SetLayout(op="set_layout",mode="crop" if command.endswith("crop") else "blur_fit")
     if command in {"swap panels","swap top and bottom","unmerge"}:
         return ReverseSplit(op="reverse_split_action",action="unmerge" if command=="unmerge" else "swap_panels")
-    if command in {"make static","lock camera","no zoom","split here","reset to ai"}:
+    aliases = {"static":"make static","lock the camera":"lock camera","reset":"reset to ai",
+               "reset to ai plan":"reset to ai","dont zoom so much":"zoom out","less zoom":"zoom out",
+               "make smoother":"smooth motion","smoother":"smooth motion","smooth the pan":"smooth motion",
+               "keep both people":"keep both","keep both actors":"keep both","keep them both":"keep both",
+               "put the other guy on top":"swap panels","put the other person on top":"swap panels"}
+    if command in aliases:
+        return fast_path(aliases[command])
+    if command in {"make static","lock camera","no zoom","split here","reset to ai","smooth motion","keep both"}:
         return command
+    if target := re.fullmatch(
+            r"(?:track|follow) ((?:(?:his|her|their|the) )?(?:hands?|feet|horse|dog|cat|car|prop))"
+            r"(?: throughout the shot)?",command):
+        label = target[1] if " " in target[1] else "the "+target[1]
+        return HandoffClickTrack(op="handoff_click_track",instruction=f"Click {label} on the source frame to track it.")
+    if merge := re.fullmatch(r"merge (?:this )?(?:with )?(?:the )?(next|prev|previous)(?: shot| split| angle)?",command):
+        return ReverseSplit(op="reverse_split_action",action="merge_next" if merge[1]=="next" else "merge_prev")
     if command in {"zoom in","zoom out"}:
         return NudgeCrop(op="nudge_crop",dx=0.,dy=0.,dzoom=.08 if command=="zoom in" else -.08)
     if match := re.fullmatch(r"(?:move|nudge)(?: crop)? (left|right|up|down)",command):
@@ -167,26 +201,43 @@ class ResidentEditor:
             if generation == self.generation:
                 self.close()
 
-    def complete(self, work, image, context, prompt, labels):
+    def complete(self, work, image, context, prompt, labels, status=None):
         if self.timer:
             self.timer.cancel()
         self.generation += 1
+        notify = status or (lambda _phase: None)
+        resident = self.server is not None
         try:
-            if self.server is None:
-                self.server = self.stack.enter_context(local_server(
-                    Path(work)/"ai_editor.log",None,MODEL_NAME,image_tokens=448))
-            base,model = self.server
-            result = request(base,"/v1/chat/completions",{
-                "model":model,"temperature":0,"max_tokens":768,"cache_prompt":True,
-                "response_format":{"type":"json_schema","json_schema":{
-                    "name":"AIEditPlan","strict":True,"schema":response_schema(labels,prompt)}},
-                "messages":[{"role":"system","content":SYSTEM},{"role":"user","content":[
-                    {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(image).decode()}},
-                    {"type":"text","text":context+"\nEditorial request: "+prompt}]}]})
-            return AIEditPlan.model_validate_json(result["choices"][0]["message"]["content"])
-        except Exception:
-            self.close()
-            raise
+            for attempt in range(2):
+                if self.server is None:
+                    notify("Restarting local AI Director…" if attempt else "Starting local AI Director…")
+                    self.server = self.stack.enter_context(local_server(
+                        Path(work)/"ai_editor.log",None,MODEL_NAME,image_tokens=448,startup_timeout=38))
+                base,model = self.server
+                notify("Thinking…")
+                payload = {
+                    "model":model,"temperature":0,"max_tokens":768,"cache_prompt":True,
+                    "response_format":{"type":"json_schema","json_schema":{
+                        "name":"AIEditPlan","strict":True,"schema":response_schema(labels,prompt)}},
+                    "messages":[{"role":"system","content":SYSTEM},{"role":"user","content":[
+                        {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(image).decode()}},
+                        {"type":"text","text":context+"\nEditorial request: "+prompt}]}]}
+                try:
+                    result = request(base,"/v1/chat/completions",payload,timeout=45)
+                except (URLError,ConnectionError,TimeoutError) as exc:
+                    if isinstance(exc,HTTPError) and exc.code<500:
+                        raise RuntimeError(f"Local AI Director rejected the request (HTTP {exc.code}).") from exc
+                    self.close()
+                    if not resident or attempt:
+                        raise
+                    continue
+                try:
+                    return AIEditPlan.model_validate_json(result["choices"][0]["message"]["content"])
+                except (ValidationError,KeyError,IndexError):
+                    if attempt:
+                        raise
+                    notify("Checking the proposed edit…")
+                    context += " Return the smallest valid operation list, or ask one clarification."
         finally:
             if self.server:
                 self.timer = Timer(self.ttl,self.expire,args=(self.generation,))
@@ -199,6 +250,8 @@ class VisibleTrack(NamedTuple):
     key: tuple
     cast_id: str | None
     shirt: str | None
+    x: float = .5
+    y: float = .5
 
 
 def shirt_color(image, face):
@@ -277,7 +330,7 @@ def story_frame(plan, rows, entry, frame, shots, read_frame, *, prompt="", panel
             else:
                 drawn.append(d["x"])
                 shirt = shirt_color(pixels,(a,b,c,f)) if key[0]=="faces" else None
-                labels[next_id] = VisibleTrack(shot_id,key,subject.get("cast_id"),shirt)
+                labels[next_id] = VisibleTrack(shot_id,key,subject.get("cast_id"),shirt,d["x"],d["y"])
                 label = f"[{next_id}] "+(subject.get("cast_id") or "")
                 next_id += 1
                 cv2.rectangle(image,(a,b),(c,f),color,1)
@@ -313,7 +366,14 @@ def story_frame(plan, rows, entry, frame, shots, read_frame, *, prompt="", panel
             if adjacent and row.get("split_kind")!="cross_shot" and any(e["shots"]==ids for e in graph.get("edges",[])):
                 neighbor = (row,(row["start"]+row["end"])//2,None,"Next angle" if delta==1 else "Previous angle")
                 break
-    context = f"Current shot {sid}, frame {frame}, layout {entry['mode']}."
+    camera = entry[main_panel]["box"] if cross else dict(zip(("x","y","zoom"),pose(entry,frame)))
+    context = (f"Current shot {sid}, frame {frame}, layout {entry['mode']}. "
+               f"Current camera x={camera['x']:.2f}, y={camera['y']:.2f}, zoom={camera['zoom']:.2f}.")
+    shot = shots[sid]
+    transcript = (shot.get("transcript") or next((e.get("transcript","") for e in rows
+                  if e["shot_id"]==sid and e.get("transcript")),""))[:140]
+    if transcript:
+        context += f" Dialogue evidence only: {transcript!r}."
     if neighbor:
         row,at,panel,title = neighbor
         other_sid = (row[panel] if panel else row)["shot_id"]
@@ -324,7 +384,7 @@ def story_frame(plan, rows, entry, frame, shots, read_frame, *, prompt="", panel
     if cross:
         context += f" Top is shot {entry['top_panel']['shot_id']}; bottom is shot {entry['bottom_panel']['shot_id']}."
     context += " Numbered tracks: "+(", ".join(
-        f"[{n}] shot {ref.shot_id}, cast {ref.cast_id or 'unknown'}"
+        f"[{n}] shot {ref.shot_id}, cast {ref.cast_id or 'unknown'}, x={ref.x:.2f}, y={ref.y:.2f}"
         +(f", {ref.shirt} shirt cue" if ref.shirt else "") for n,ref in labels.items()) or "none")+"."
     if focus := next((n for n,ref in labels.items()
                       if ref.shot_id==sid and list(ref.key)==entry.get("selected_track")),None):
@@ -336,6 +396,11 @@ def trim(entry, start, end):
     result = {**entry,"start":start,"end":end}
     if start==entry["start"] and end==entry["end"]:
         return result
+    if entry["mode"]=="split_stack" and entry.get("split_kind")!="cross_shot":
+        for index,key in enumerate(("top_box","bottom_box")):
+            if (entry.get(key) or {}).get("keyframes"):
+                camera = trim({**same_shot_camera(entry,index),"mode":"crop"},start,end)
+                result[key] = {**entry[key],"keyframes":camera["keyframes"],"interpolation":camera["interpolation"]}
     if entry.get("keyframes") and entry.get("interpolation")!="static":
         frames = np.arange(start,end+1)
         write_path(result,frames,np.array([pose(entry,int(frame)) for frame in frames]))
@@ -346,32 +411,68 @@ def next_id(rows):
     return 1+max(e["id"] for row in rows for e in [row,*(row.get("merged_from_entries") or [])])
 
 
-def adjust_camera(entry, frame, action, panel):
-    camera = entry
+def adjust_camera(entry, frame, action, panel, plan=None):
+    camera = base = entry
+    aspect = 9/16
     if entry["mode"]=="split_stack":
-        index = {"top":0,"bottom":1,"active":panel}[action.panel if isinstance(action,NudgeCrop) else "active"]
+        index = {"top":0,"bottom":1,"active":panel}[action.panel if isinstance(action,(NudgeCrop,ZoomTo)) else "active"]
         side = ("top","bottom")[index]
+        aspect = 9/8
         if entry.get("split_kind")=="cross_shot":
             camera = entry[side+"_panel"]
+            base = camera["box"]
             frame = resolve_panel_frame(entry,side+"_panel",frame)
         else:
-            camera = entry[side+"_box"]
+            camera = base = entry[side+"_box"]
+    elif isinstance(action,ZoomTo) and action.panel!="active":
+        raise EditUnavailable("Choose a split-stack to zoom an individual panel.")
     if entry["mode"]=="blur_fit":
         raise EditUnavailable("Switch to Crop before adjusting the camera.")
-    base = camera.get("box",camera)
+    timing = camera if camera.get("start") is not None else entry
+    current = {**timing,**camera,**base,"keyframes":camera.get("keyframes",[]),
+               "interpolation":camera.get("interpolation","static")}
+
+    def position(x,y,zoom):
+        if plan:
+            return clamp_pose(plan,x,y,zoom,aspect,timing)
+        return float(np.clip(x,0,1)),float(np.clip(y,0,1)),float(np.clip(zoom,1,MAX_ZOOM))
+
+    if isinstance(action,ZoomTo):
+        if not 1<=action.scale<=MAX_ZOOM:
+            raise EditUnavailable("Zoom must be between 1.00x and 3.00x.")
+        x,y,_ = pose(current,frame)
+        new = dict(zip(("x","y","zoom"),position(x,y,action.scale)))
+        if current["keyframes"] and current["interpolation"]!="static":
+            t = (frame-timing["start"])/max(1,timing["end"]-timing["start"])
+            keys = [p for p in camera["keyframes"] if abs(p["t_norm"]-t)>1e-8]
+            camera["keyframes"] = sorted([*keys,{"t_norm":t,**new}],key=lambda p:p["t_norm"])
+        else:
+            base.update(new)
+        target = f"the {('top','bottom')[index]} panel" if entry["mode"]=="split_stack" else "the crop"
+        return f"Set {target} to {action.scale:.2f}x."
     if action=="make static" or action=="lock camera":
-        current = pose({**camera,**base},frame)
-        base.update(zip(("x","y","zoom"),current))
-        if "start" in camera:
-            camera.update(keyframes=[],interpolation="static")
+        base.update(zip(("x","y","zoom"),pose(current,frame)))
+        camera.update(keyframes=[],interpolation="static")
         return "Locked the camera at the playhead."
+    if action=="smooth motion":
+        if not camera.get("keyframes") or camera.get("interpolation")=="static":
+            raise EditUnavailable("The camera is already static.",["Track his hands","Nudge left"])
+        frames = np.arange(timing["start"],timing["end"]+1)
+        path = np.array([pose(current,int(f)) for f in frames])
+        _,_,w,h = active_rect(plan,timing)
+        half = np.minimum(1,h*aspect/w)/path[:,2]/2
+        rate = float(Fraction(plan["fps"]))
+        path[:,0] = smooth_pan(path[:,0],np.column_stack([half,1-half]),rate,.4,strength=2.)
+        write_path(current,frames,path,preserve_motion=True)
+        base.update({k:current[k] for k in ("x","y","zoom")})
+        camera.update(keyframes=current["keyframes"],interpolation=current["interpolation"])
+        return "Smoothed the horizontal camera motion across the shot."
     for p in (base,*camera.get("keyframes",[])):
         if action=="no zoom":
             p.update(zoom=1.,y=.5)
         else:
-            p.update(x=max(0.,min(1.,p.get("x",.5)+action.dx)),
-                     y=max(0.,min(1.,p.get("y",.5)+action.dy)),
-                     zoom=max(1.,min(1.4,p.get("zoom",1.)+action.dzoom)))
+            p.update(zip(("x","y","zoom"),position(p.get("x",.5)+action.dx,
+                     p.get("y",.5)+action.dy,p.get("zoom",1.)+action.dzoom)))
     return "Set the camera to 1× while preserving its horizontal path." if action=="no zoom" else "Adjusted the crop while preserving its keyframes."
 
 
@@ -392,7 +493,7 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
         rows[index:index+len(past)] = future
         changed.update(e["id"] for e in past+future)
 
-    def reframe(entry, op, shirt=None):
+    def reframe(entry, op, shirt=None, *, panel_camera=False):
         shot = shots[entry["shot_id"]]
         if shirt:
             matching = [n for n,ref in labels.items() if ref.shot_id==entry["shot_id"] and ref.shirt==shirt]
@@ -412,11 +513,18 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
                      gaze_direction={"lead_left":"left","lead_right":"right"}.get(op.framing,"center"))
         _,_,w,h = active_rect(plan,entry)
         zoom = {"no_zoom":1.,"subtle":1.12,"tight":1.28}[op.zoom]
-        if op.framing=="wider_action" or re.search(r"\bno zoom\b",prompt,re.I):
+        if re.search(r"\b(?:tight (?:static )?(?:portrait|crop)|tighten (?:the )?(?:crop|framing))\b",prompt,re.I):
+            zoom = 1.28
+        if op.framing=="wider_action" or re.search(r"\b(?:no zoom|without zoom(?:ing)?)\b",prompt,re.I):
             zoom = 1.
-        motion = "static" if re.search(r"\b(?:locked camera|lock camera|make static)\b",prompt,re.I) else op.motion
-        solve_entry(entry,shot,group,h*9/16/w,float(Fraction(plan["fps"])),plan["style"],
-                    {"zoom":zoom,"follow_mode":motion,
+        explicit = requested_zoom(prompt)
+        if explicit is not None:
+            if not 1<=explicit<=MAX_ZOOM:
+                raise EditUnavailable("Zoom must be between 1.00x and 3.00x.")
+            zoom = explicit
+        motion = "static" if re.search(r"\b(?:locked camera|lock (?:the )?camera|static|tripod)\b",prompt,re.I) else op.motion
+        solve_entry(entry,shot,group,h*(9/8 if panel_camera else 9/16)/w,float(Fraction(plan["fps"])),plan["style"],
+                    {"zoom":zoom,"max_zoom":MAX_ZOOM if explicit is not None else None,"follow_mode":motion,
                      "gaze_direction":entry["gaze_direction"],"center":op.framing=="center"})
         return f"Reframed on cast {ref.cast_id}." if ref.cast_id else f"Reframed on subject [{op.track_id}]."
 
@@ -481,6 +589,7 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
                     camera = row["top_panel" if top_shot==a["shot_id"] else "bottom_panel"]
                     camera["box"]["x"] = target["x"]
                     camera["cast_id"] = top_ref.cast_id
+                validate_split_stack(row,plan,automatic=True)
                 replace([a,b],[row])
                 reply = "Merged the reverse angles into a split-stack."
             elif action=="unmerge":
@@ -521,14 +630,58 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
                 row.update(top_box=dict(x=a["x"],y=a["y"],zoom=1.4),
                            bottom_box=dict(x=b["x"],y=b["y"],zoom=1.4),
                            split_kind="same_shot",ots_override=force)
+                validate_split_stack({**row,"mode":"split_stack"},plan,automatic=True)
             elif op.mode!="split_stack":
                 row.update(split_kind=None,ots_override=False)
             row["mode"] = op.mode
             reply = f"Switched to {op.mode.replace('_',' ')}."
         elif isinstance(op,ReframeTrack):
             if row.get("split_kind")=="cross_shot":
-                raise EditUnavailable("Unmerge the reverse-angle split before reframing a source track.")
-            reply = reframe(row,op,shirts[0] if len(shirts)==1 else None)
+                ref = labels.get(op.track_id)
+                if len(shirts)==1:
+                    refs = [r for r in labels.values() if r.shirt==shirts[0]]
+                    if len(refs)==1:
+                        ref, = refs
+                panel_key = next((k for k in ("top_panel","bottom_panel") if ref and row[k]["shot_id"]==ref.shot_id),None)
+                if not panel_key:
+                    raise EditUnavailable("Which panel should I reframe?",["Swap panels","Unmerge"])
+                camera = row[panel_key]
+                framing = {**camera,**camera["box"]}
+                reply = reframe(framing,op,shirts[0] if len(shirts)==1 else None,panel_camera=True)
+                camera.update(box={k:framing[k] for k in ("x","y","zoom")},
+                              keyframes=framing["keyframes"],interpolation=framing["interpolation"],
+                              cast_id=ref.cast_id)
+            elif row["mode"]=="split_stack":
+                requested_panel = re.search(r"\b(top|bottom)\s+(?:[ab]\s+)?panel\b",prompt,re.I)
+                index = int(requested_panel[1].lower()=="bottom") if requested_panel else panel
+                key = ("top_box","bottom_box")[index]
+                framing = same_shot_camera(row,index)
+                reply = reframe(framing,op,shirts[0] if len(shirts)==1 else None,panel_camera=True)
+                row[key] = {**row[key],**{k:framing[k] for k in ("x","y","zoom","keyframes","interpolation")}}
+            else:
+                reply = reframe(row,op,shirts[0] if len(shirts)==1 else None)
+        elif op=="keep both":
+            if row["mode"]=="split_stack":
+                raise EditUnavailable("Both split panels are already visible.",["Swap panels","Unmerge"])
+            shot = shots[row["shot_id"]] if row["shot_id"]<len(shots) else {}
+            groups = candidate_groups(shot)
+            faces = [(key,group) for key,group in groups.items() if key[0]=="faces" and
+                     sum(row["start"]<=d["frame"]<=row["end"] for d in group)>=4]
+            if len(faces)!=2:
+                raise EditUnavailable("Which two subjects should stay visible?",["Merge next split","Merge prev split"])
+            _,_,w,h = active_rect(plan,row)
+            ratio,fps = h*9/16/w,float(Fraction(plan["fps"]))
+            span = np.arange(row["start"],row["end"]+1)
+            ((a,ag),(b,bg)) = faces
+            ax,_,aw,_ = subject_path(shot,a,ag,span,fps)
+            bx,_,bw,_ = subject_path(shot,b,bg,span,fps)
+            footprint = np.maximum(ax[:,0]+aw/2,bx[:,0]+bw/2)-np.minimum(ax[:,0]-aw/2,bx[:,0]-bw/2)
+            if np.max(footprint)>ratio*.97:
+                raise EditUnavailable("Both subjects need more room than one portrait crop. Which layout should I preview?",
+                                      ["Blur Fit","Show both people in a split stack"])
+            row.update(mode="crop",selected_track=list(a),two_shot_tracks=[a[1],b[1]])
+            solve_entry(row,shot,ag,ratio,fps,plan["style"],{"zoom":1.})
+            reply = "Kept both people in one full-bleed crop."
         elif op=="split here" or isinstance(op,SplitAndReframe):
             cut = (row["start"]+row["end"]+1)//2 if isinstance(op,SplitAndReframe) and op.at=="midpoint" else frame
             if not row["start"]<cut<=row["end"] or row.get("split_kind")=="cross_shot":
@@ -546,7 +699,7 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
             row = a if frame<cut else b
             reply = "Split the shot and preserved independent framing on each half."
         else:
-            reply = adjust_camera(row,frame,op,panel)
+            reply = adjust_camera(row,frame,op,panel,plan)
         row.update(source="manual_ui",approved=False,framing_rationale="Preserve the framing selected in the AI Shot Editor.")
         changed.add(row["id"])
         restored.discard(row["id"])

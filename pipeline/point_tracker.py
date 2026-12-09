@@ -137,6 +137,8 @@ def track_point_in_shot(video_path, shot_start, shot_end, seed_t_norm, seed_x_no
                                     seed_x_norm,seed_y_norm,.012,.017)
     frames = np.unique(np.r_[dense_frames(shot_start,shot_end,fps,interactive=interactive),seed_frame])
     target = np.column_stack([np.interp(frames,indices,points[:,i]) for i in range(2)])
+    from .planner import smooth_samples
+    target = np.clip(smooth_samples(target,fps),0,1)
     path, _ = solve_path(frames,target,np.full(len(frames),.025),np.full(len(frames),.025),
                          np.ones(len(frames)),ratio,fps,style,click=True)
     entry = {"start":shot_start,"end":shot_end}

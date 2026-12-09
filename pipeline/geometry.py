@@ -3,6 +3,8 @@ import bisect
 import cv2
 import numpy as np
 
+from .schemas import MAX_ZOOM
+
 
 def resolve_panel_frame(entry, panel_name, output_frame):
     panel = entry[panel_name]
@@ -28,6 +30,13 @@ def panel_camera(panel):
     return {**panel,**panel["box"],"mode":"crop"}
 
 
+def same_shot_camera(entry, index):
+    key = ("top_box","bottom_box")[index]
+    split_x = entry.get("split_x",[.25,.75])
+    box = entry.get(key) or {"x":split_x[index],"y":.5,"zoom":1.}
+    return {**entry,"keyframes":[],"interpolation":"static",**box}
+
+
 def panel_rect(plan,panel,frame):
     x,y,w,h = active_rect(plan,panel)
     l,t,cw,ch = box_rect(w,h,9/8,*pose(panel_camera(panel),frame))
@@ -51,7 +60,7 @@ def pose(entry, frame):
         indexes = [p[0] for p in points]
         return float(np.interp(frame,indexes,[p[1] for p in points])),base[1],base[2]
     t = (frame-entry["start"])/max(1,entry["end"]-entry["start"])
-    i = bisect.bisect_right([p["t_norm"] for p in points],t+1e-12)
+    i = bisect.bisect_right(points,t+1e-12,key=lambda p:p["t_norm"])
     if i==0 or i==len(points):
         p = points[0 if i==0 else -1]
         return p["x"],p["y"],p["zoom"]
@@ -62,10 +71,14 @@ def pose(entry, frame):
     return tuple(a[k]+factor*(b[k]-a[k]) for k in ("x","y","zoom"))
 
 
-def box_rect(width,height,aspect,x,y,zoom=1.):
-    zoom = max(1.,min(1.4,zoom))
+def crop_size(width,height,aspect,zoom):
     cw = max(1,round(min(width,height*aspect)/zoom))
     ch = max(1,round(min(height,width/aspect)/zoom))
+    return cw,ch
+
+
+def box_rect(width,height,aspect,x,y,zoom=1.):
+    cw,ch = crop_size(width,height,aspect,max(1.,min(MAX_ZOOM,zoom)))
     left = min(width-cw,max(0,round(x*width-cw/2)))
     top = min(height-ch,max(0,round(y*height-ch/2)))
     return left,top,cw,ch
@@ -94,18 +107,15 @@ def framing_boxes(plan,entry,frame):
     if mode=="blur_fit":
         return []
     if mode=="split_stack":
-        left,right = entry.get("split_x",[.25,.75])
-        boxes = [entry.get("top_box",dict(x=left,y=.5,zoom=1.)),
-                 entry.get("bottom_box",dict(x=right,y=.5,zoom=1.))]
-        return [box_rect(w,h,9/8,box["x"],box["y"],box.get("zoom",1.)) for box in boxes]
+        return [box_rect(w,h,9/8,*pose(same_shot_camera(entry,index),frame)) for index in range(2)]
     return [box_rect(w,h,9/16,*pose(entry,frame))]
 
 
-def clamp_pose(plan, x,y,zoom,aspect=9/16):
-    width,height = plan["width"],plan["active_h"]
-    zoom = float(np.clip(zoom,1.,1.4))
-    halfw = min(1.,height*aspect/width)/(2*zoom)
-    halfh = min(1.,width/(height*aspect))/(2*zoom)
+def clamp_pose(plan, x,y,zoom,aspect=9/16,entry=None):
+    _,_,width,height = active_rect(plan,entry or {})
+    zoom = float(np.clip(zoom,1.,MAX_ZOOM))
+    cw,ch = crop_size(width,height,aspect,zoom)
+    halfw,halfh = cw/(2*width),ch/(2*height)
     return float(np.clip(x,halfw,1-halfw)),float(np.clip(y,halfh,1-halfh)),zoom
 
 
@@ -118,7 +128,8 @@ def recover_detail(plan,entry):
         if entry.get("split_kind")=="cross_shot":
             return any(max([entry[key]["box"]["zoom"],*[p["zoom"] for p in entry[key].get("keyframes",[])]])>1.15
                        for key in ("top_panel","bottom_panel"))
-        return max((entry.get(name) or {}).get("zoom",1) for name in ("top_box","bottom_box"))>1.15
+        return any(max([box.get("zoom",1),*[p["zoom"] for p in box.get("keyframes",[])]])>1.15
+                   for box in (entry.get("top_box") or {},entry.get("bottom_box") or {}))
     zooms = [p["zoom"] for p in entry.get("keyframes",[]) if isinstance(p,dict)]
     return max([entry.get("zoom",1),*zooms])>1.15
 

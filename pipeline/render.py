@@ -1,13 +1,55 @@
 from fractions import Fraction
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from .media import seconds, tool
 from .timeline import frame_count, source_spans
 
 PRESETS = {"mezzanine": 18, "high": 15, "lossless": None}
+
+
+def export_filename(value):
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]',"_",value.strip().rstrip(" ."))
+    if stem.casefold().endswith(".mp4"):
+        stem = stem[:-4]
+    stem = stem.strip(" .")
+    if not stem:
+        raise ValueError("Enter a filename for the MP4.")
+    stem = stem.encode("utf-16-le")[:360].decode("utf-16-le","ignore").rstrip(" .")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]",
+                    stem.split(".")[0].rstrip(),re.I):
+        stem = "_"+stem
+    return stem+".mp4"
+
+
+def export_target(folder,name):
+    return next((path for path in folder.iterdir() if path.name.casefold()==name.casefold()),folder/name)
+
+
+def suggest_export_filename(folder,source,quality):
+    # Leave space for the preset and sequence so a suggested name survives
+    # the same Windows length limit when the UI later submits that name.
+    stem = source.stem.encode("utf-16-le")[:280].decode("utf-16-le","ignore")
+    prefix = export_filename(stem+"_"+quality)[:-4]
+    pattern = re.compile(re.escape(prefix)+r"_v([0-9]{1,12})\.mp4",re.I)
+    versions = [int(match[1]) for path in folder.iterdir() if (match := pattern.fullmatch(path.name))]
+    return f"{prefix}_v{max(versions,default=0)+1:02d}.mp4"
+
+
+def publish_export(final,output,overwrite):
+    try:
+        if overwrite:
+            final.replace(output)
+        elif os.name=="nt":
+            final.rename(output)
+        else:
+            os.link(final,output)
+    except FileExistsError as exc:
+        raise FileExistsError(f"{output.name} already exists. Choose another filename or confirm overwrite.") from exc
 
 
 def video_options(preset):
@@ -43,25 +85,32 @@ def validate(plan, *, allow_empty=False):
     return entries, fps
 
 
-def run_ffmpeg(args, tmp, cancel, on_frame=None):
+def run_ffmpeg(args, tmp, cancel, on_frame=None, *, stall_timeout=None):
     stats=tmp/"progress.txt"
     log=tmp/"ffmpeg.log"
+    stats.unlink(missing_ok=True)
     with log.open("wb") as errors:
         process=subprocess.Popen([tool("ffmpeg"),"-nostdin","-hide_banner","-y",
                                   "-progress",str(stats),"-stats_period","0.25",*map(str,args)],
                                  stdout=subprocess.DEVNULL,stderr=errors,
                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
         try:
+            last,updated = -1,monotonic()
             while process.poll() is None:
                 if cancel is not None and cancel.is_set():
                     raise RenderCancelled()
-                if on_frame and stats.is_file():
+                if (on_frame or stall_timeout) and stats.is_file():
                     with stats.open("rb") as stream:
                         stream.seek(max(0,stats.stat().st_size-4096))
                         rows=stream.read().splitlines()
                     frames=[int(r[6:]) for r in rows if r.startswith(b"frame=") and r[6:].strip().isdigit()]
-                    if frames:
-                        on_frame(frames[-1])
+                    if frames and frames[-1]>last:
+                        last,updated=frames[-1],monotonic()
+                        if on_frame:
+                            on_frame(last)
+                if stall_timeout and monotonic()-updated>stall_timeout:
+                    raise RuntimeError(f"FFmpeg stopped advancing after {max(0,last)} frames. "+
+                                       log.read_text(errors="replace")[-4000:])
                 try:
                     process.wait(timeout=.12)
                 except subprocess.TimeoutExpired:
@@ -70,9 +119,14 @@ def run_ffmpeg(args, tmp, cancel, on_frame=None):
             if process.poll() is None:
                 process.kill()
                 process.wait()
-    stats.unlink(missing_ok=True)
     if process.returncode:
         raise RuntimeError(log.read_text(errors="replace"))
+    if on_frame is not None and stats.is_file():
+        rows=stats.read_bytes().splitlines()
+        frames=[int(r[6:]) for r in rows if r.startswith(b"frame=") and r[6:].strip().isdigit()]
+        if frames and frames[-1]>last:
+            on_frame(frames[-1])
+    stats.unlink(missing_ok=True)
 
 
 class RenderCancelled(Exception):
@@ -157,12 +211,14 @@ def render_rgb(plan,entries,fps,encoded,cuts,quality,sharpen_zoom,progress,cance
 
 
 def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="mezzanine",
-           *, sharpen_zoom=False, observed=None):
+           *, sharpen_zoom=False, observed=None, overwrite=True):
     if quality not in PRESETS:
         raise ValueError(f"Unknown quality preset: {quality}")
     entries,fps = validate(plan)
     if plan.get("version",1)<3:
         raise ValueError("Render requires a Studio plan from v3 or later")
+    if not overwrite and os.path.lexists(output):
+        raise FileExistsError(f"{output.name} already exists. Choose another filename or confirm overwrite.")
     total = frame_count(plan)
     with TemporaryDirectory(dir=output.parent) as directory:
         tmp = Path(directory)
@@ -174,11 +230,11 @@ def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="
             offset += entry["end"]-entry["start"]+1
         cuts.write_text(",".join(cuts_at),encoding="ascii")
         encoded = tmp/"video.mp4"
-        if plan.get("version",1)>=6 and quality!="lossless" and not (plan["width"]%2 or plan["height"]%2):
+        if quality=="lossless" or plan.get("version",1)>=6 and not (plan["width"]%2 or plan["height"]%2):
             from .nvenc import encode_native
 
             backend = encode_native(plan,entries,fps,encoded,cuts,video_options(quality),sharpen_zoom,
-                                    progress,cancel,total,observed)
+                                    progress,cancel,total,observed,rgb=quality=="lossless")
         else:
             backend = render_rgb(plan,entries,fps,encoded,cuts,quality,sharpen_zoom,progress,
                                  cancel,total,observed)
@@ -190,10 +246,11 @@ def render(plan,output,normalize_audio=False,progress=None,cancel=None,quality="
                           "colour_primaries=1:transfer_characteristics=1:matrix_coefficients=0:video_full_range_flag=1")
         run_ffmpeg(["-loglevel","error","-i",encoded,*audio_input,"-map","0:v:0",
             *audio_mapping,"-t",seconds(total,fps),"-c:v","copy","-bsf:v","h264_metadata="+color_metadata,
-            "-movflags","+faststart+write_colr","-video_track_timescale",fps.numerator,tmp/"final.mp4"],tmp,cancel)
+            "-movflags","+write_colr" if quality=="lossless" else "+faststart+write_colr",
+            "-video_track_timescale",fps.numerator,tmp/"final.mp4"],tmp,cancel)
         if cancel is not None and cancel.is_set():
             raise RenderCancelled()
-        (tmp/"final.mp4").replace(output)
+        publish_export(tmp/"final.mp4",output,overwrite)
         if observed:
             observed(total,total,output.stat().st_size)
     return backend

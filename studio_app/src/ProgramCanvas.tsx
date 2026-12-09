@@ -1,4 +1,4 @@
-import { activeArea, box } from './model'
+import { activeArea, box, cameraEntry } from './model'
 import type { Entry, Plan, Pose, Rect } from './model'
 import { fit, surface } from './SourceCanvas'
 
@@ -25,8 +25,8 @@ export function drawProgram(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan
     image(active,{...inner,x:f.x+inner.x,y:f.y+inner.y})
   } else if(entry?.mode==='split_stack') {
     points.forEach((p,i)=>{
-      const panel=i?entry.bottom_panel:entry.top_panel
-      image(box(plan,p,9/8,panel?{...entry,active_rect:panel.active_rect}:entry),{...f,y:f.y+i*f.h/2,h:f.h/2},i&&second?second:video)
+      image(box(plan,p,9/8,cameraEntry(entry,i)),{...f,y:f.y+i*f.h/2,h:f.h/2},
+        i&&entry.split_kind==='cross_shot'&&second?second:video)
     })
     if(entry.split_kind==='cross_shot'){ctx.fillStyle='#0B0D12';ctx.fillRect(f.x,f.y+f.h/2-f.h/1920,f.w,f.h/960)}
   } else image(box(plan,points[0]??{x:.5,y:.5,zoom:1},9/16,entry),f)

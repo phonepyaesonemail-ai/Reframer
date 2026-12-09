@@ -51,18 +51,20 @@ class ReverseAngles(unittest.TestCase):
         with self.assertRaises(ValidationError):
             PlanEntry.model_validate({**entry,"end":entry["end"]-1})
 
-    def test_saved_occluder_track_is_repaired_on_replan(self):
+    def test_automatic_occluder_track_is_repaired_and_manual_camera_survives_replan(self):
         from studio.server import preserve_edits
 
         tracks = fixture()
         fresh = plan(tracks)
         original = deepcopy(fresh["entries"][0]["merged_from_entries"])
-        original[0].update(source="manual_ui",selected_track=["objects",3],x=.25,
+        original[0].update(source="ai",approved=True,selected_track=["objects",3],x=.25,
                            interpolation="linear",keyframes=[dict(t_norm=0.,x=.25,y=.5,zoom=1.)])
         prior = {**fresh,"entries":original}
         restored = preserve_edits(prior,fresh)
         first,second = restored
         self.assertEqual(first["selected_track"],["faces",1])
+        original[0]["source"]="manual_ui"
+        self.assertEqual(preserve_edits(prior,fresh)[0],original[0])
         self.assertEqual(first["x"],.68)
         self.assertEqual(first["keyframes"],[])
         self.assertEqual(second["start"],131)

@@ -28,7 +28,7 @@ def ledger(entry, shot, node):
     if back:
         rationale += f" Excluded the foreground back at x={back['x']:.2f}."
         rejected.insert(0,"A same-angle split would give the foreground back its own panel.")
-    reason = (f"{shot.get('transition_in','hard').title()} source transition" if entry["real_cut"] else
+    reason = entry.get("editorial_cut_reason") or (f"{shot.get('transition_in','hard').title()} source transition" if entry["real_cut"] else
               f"Virtual speaker cut at source frame {entry['start']} to track {entry['selected_track']}")
     story = shot.get("storyboard") or []
     beat = entry["narrative_beat"]

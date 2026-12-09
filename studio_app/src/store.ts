@@ -1,6 +1,6 @@
-import { create } from 'zustand'
-import { activateProject, api, at, basicPose, clampPose, interpolation, normalTime, pose, resolvePanelFrame, transforms } from './model'
-import type { Entry, SyncMode, Keyframe, Layout, Media, Plan, Pose, Project, Style } from './model'
+﻿import { create } from 'zustand'
+import { activeArea, activateProject, api, at, basicPose, cameraEntry, cameraFrame, clampPose, interpolation, normalTime, panelBoxKey, panelKey, pose, transforms } from './model'
+import type { CameraMotion, Entry, Interpolation, SyncMode, Keyframe, Layout, Media, Plan, Pose, Project, Style } from './model'
 
 type Draft = { id: number; index: number; point: Pose; node?: number }
 type History = { past: Entry[][]; future: Entry[][] }
@@ -12,11 +12,11 @@ type State = {
   project?: Project; media?: Media; entries: Entry[]; selected?: number; frame: number
   seek?: { frame: number; nonce: number }; playing: boolean; loop: boolean; boxIndex: number
   speed: number; volume: number; muted: boolean; overlay: boolean; safe: boolean
-  scope: 'flagged' | 'all'; filter: string; saving: 'Saved' | 'Saving…' | 'Save failed'; error?: string
+  scope: 'flagged' | 'all'; filter: string; saving: 'Saved' | 'Savingâ€¦' | 'Save failed'; error?: string
   hoverEntry?:Entry; draft?: Draft; history: History; motionTrail: boolean; trackMode: boolean; working?: string
   palette?: 'commands' | 'help'; exportOpen: boolean; sharpenZoom: boolean; exportPreset: 'mezzanine'|'high'|'lossless'
   projectPicker: boolean; committed: string
-  aiReply?: AIResponse; aiPreview?: Entry[]; aiWorking: boolean; trackHint?: string
+  aiReply?: AIResponse; aiPreview?: Entry[]; aiWorking: boolean; aiStatus?:string; aiError?:string; trackHint?: string
 }
 export const useStudio = create<State>(() => ({
   entries: [], frame: 0, playing: false, loop: false, boxIndex: 0, speed: 1, volume: .75,
@@ -44,7 +44,7 @@ export const visible = (s: State) => s.entries.filter(e=>matches(e,s.scope,s.fil
 
 export async function load(id?:string) {
   if(get().working)return
-  set({working:'Opening project…'})
+  set({working:'Opening projectâ€¦'})
   try {
     await flush()
     const project = await api<Project>('/api/project','GET',undefined,id??'')
@@ -56,6 +56,7 @@ export async function load(id?:string) {
     set({ project, media:project.media, entries, frame, selected:e?.id,
       seek:{frame,nonce:++nonce}, committed:version,
       trackMode:false, trackHint:undefined, aiPreview:undefined, aiReply:undefined, aiWorking:false,
+      aiStatus:undefined, aiError:undefined,
       playing:false, filter:'', draft:undefined, error:undefined,
       history:{past:[],future:[]} })
   } catch (error) { set({ error:String(error) }) }
@@ -69,11 +70,6 @@ async function drain() {
       version=result.revision
       if(!dirty)set({entries:result.entries,committed:version})
     } catch (error) {
-      if(!dirty && String(error).match(/panels overlap|foreground back|front-facing subject/i)){
-        const previous=get().history.past.at(-1)
-        if(previous)set({entries:previous,...selection(previous,get().frame),saving:'Saved',error:String(error)})
-        return
-      }
       dirty=true
       set({saving:'Save failed',error:String(error)})
       throw error
@@ -88,7 +84,7 @@ export async function flush() {
 }
 function queue(immediate = true) {
   dirty=true
-  set({saving:'Saving…'})
+  set({saving:'Savingâ€¦'})
   clearTimeout(timer)
   if (immediate) void flush().catch(() => {})
   else timer=setTimeout(() => void flush().catch(() => {}),240)
@@ -101,33 +97,55 @@ function replace(entries: Entry[], immediate=true) {
   queue(immediate)
 }
 let aiRequest = 0
+let aiAbort:AbortController|undefined
 export async function previewAI(prompt: string) {
   const s=get(), entry=current(s)
-  if (!entry || !prompt.trim() || s.working || s.draft || s.frame<entry.start || s.frame>entry.end) return
+  if(!prompt.trim()||s.aiWorking)return
+  if(!entry||s.frame<entry.start||s.frame>entry.end){set({aiError:'Select a shot at the playhead to preview an edit.'});return}
+  if(s.working||s.draft){set({aiError:'Finish the current edit before asking the AI Shot Editor.'});return}
   const token=++aiRequest
+  const requestId=globalThis.crypto?.randomUUID?.()??`${Date.now()}-${Math.random()}`
+  const abort=new AbortController()
+  aiAbort=abort
+  const timeout=window.setTimeout(()=>abort.abort('The local AI Director timed out.'),180000)
+  const phase=window.setInterval(()=>{
+    void api<{phase?:string}>(`/api/shot/ai-edit/status?request_id=${encodeURIComponent(requestId)}`,
+      'GET',undefined,s.project?.id,abort.signal).then(status=>{
+      if(token===aiRequest&&status.phase)set({aiStatus:status.phase})
+    }).catch(()=>{})
+  },350)
   set({aiWorking:true,aiReply:undefined,aiPreview:undefined,hoverEntry:undefined,
-    playing:false,trackMode:false,trackHint:undefined,error:undefined})
+    aiStatus:'Preparing shot preview…',aiError:undefined,playing:false,trackMode:false,trackHint:undefined,error:undefined})
   try {
     await flush()
     const rev=version
     const result=await api<AIResponse>('/api/shot/ai-edit/preview','POST',
-      {revision:rev,id:entry.id,frame:s.frame,prompt:prompt.trim(),panel:s.boxIndex})
+      {revision:rev,id:entry.id,frame:s.frame,prompt:prompt.trim(),panel:s.boxIndex,request_id:requestId},
+      s.project?.id,abort.signal)
     const now=get()
-    if(token!==aiRequest || now.project!==s.project || version!==rev || now.saving!=='Saved'
-       || now.selected!==entry.id || now.frame!==s.frame || now.draft) return
+    if(token!==aiRequest||now.project?.id!==s.project?.id)return
+    if(version!==rev || now.saving!=='Saved' || now.draft){
+      set({aiError:'The timeline changed during this request. Run the edit again on the current shot.'});return
+    }
     const rows=result.proposed_entries
     set({aiReply:result, aiPreview:rows.length?rows:undefined,
       ...(result.handoff==='click_track'?{trackMode:true,trackHint:result.assistant_reply}:{})})
-    if(rows.length)go(s.frame)
+    if(rows.length||result.handoff==='click_track'){
+      set({playing:false})
+      go(s.frame)
+    }
   } catch(error) {
-    if(token===aiRequest)set({error:String(error)})
+    if(token===aiRequest)set({aiError:abort.signal.aborted?String(abort.signal.reason):
+      error instanceof Error?error.message:String(error)})
   } finally {
-    if(token===aiRequest)set({aiWorking:false})
+    clearInterval(phase);clearTimeout(timeout)
+    if(token===aiRequest){aiAbort=undefined;set({aiWorking:false,aiStatus:undefined})}
   }
 }
 export function discardAI() {
   ++aiRequest
-  set({aiPreview:undefined,aiReply:undefined,aiWorking:false,playing:false})
+  aiAbort?.abort();aiAbort=undefined
+  set({aiPreview:undefined,aiReply:undefined,aiWorking:false,aiStatus:undefined,aiError:undefined,playing:false})
   go(get().frame)
 }
 export function acceptAI() {
@@ -149,12 +167,12 @@ function tag(e:Entry):Entry {
   if(e.mode==='split_stack')flags.push('SPLIT_STACK')
   if(e.manual_flag)flags.push('MANUAL_FLAG')
   if(e.split_kind==='cross_shot'&&!flags.includes('REVERSE_SHOT_MERGE'))flags.push('REVERSE_SHOT_MERGE')
-  const concern=flags.includes('REVERSE_SHOT_MERGE')?'REVERSE_SHOT_MERGE':flags[0]
+  const concern=['REVERSE_SHOT_MERGE','ZOOM_FRAMING'].find(f=>flags.includes(f))??flags[0]
   const needs_review=!!(e.manual_flag||(!e.approved&&concern))
   const risk_note=concern==='MANUAL_FLAG'?'An editor marked this shot for review.':concern?e.risk_note:null
   return {...e,qc_flags:flags,needs_review,flag_reason:needs_review?concern??null:null,risk_note}
 }
-const manual = (e:Entry): Entry => tag({...e,source:'manual_ui',approved:false,qc_flags:[],
+const manual = (e:Entry): Entry => tag({...e,source:'manual_ui',approved:false,qc_flags:[],panel_isolation:undefined,
   framing_rationale:'Preserve the framing selected in Studio.'})
 function selection(entries:Entry[],frame:number,backward=false) {
   const row = at(entries,frame)
@@ -208,23 +226,19 @@ export function setLayout(mode: Layout, toggle=false) {
   if (!s.project) return
   const plan=s.project.plan
   update(e=>{
-    if(e.split_kind==='cross_shot'){set({error:'Unmerge the shots before changing layout.'});return e}
-    if(mode==='split_stack' && e.mode!==mode){
-      const options=reverseShots()
-      if(options.length && plan.scene_graph?.nodes[e.shot_id].front_count===1){
-        if(window.confirm('Show the front-facing subject from the adjacent reverse angle in the second panel?'))void reverseMerge(options[0])
-        return e
-      }
-      const node=plan.scene_graph?.nodes[e.shot_id]
-      if(node && node.front_count<2 && node.subjects.some(p=>p.back||p.is_ots_occluder)){
-        set({error:'A single-angle split would show a foreground back.'});return e
-      }
+    if(e.split_kind==='cross_shot'){
+      if(mode==='split_stack')return e
+      set({error:'Unmerge the shots before changing layout.'});return e
     }
     const layout=toggle && e.mode===mode?'crop':mode
+    const aperture=activeArea(plan,e)
+    const half=Math.min(1,aperture.h*9/8/aperture.w)/2.8
+    const offset=Math.max(.20,Math.min(half+.008,.5-half))
     return manual({...e,mode:layout,...(layout==='split_stack'?{
-      top_box:e.top_box ?? clampPose(plan,{x:.20,y:.5,zoom:1.4},true,e),
-      bottom_box:e.bottom_box ?? clampPose(plan,{x:.80,y:.5,zoom:1.4},true,e),
-    }:{})})
+      split_kind:'same_shot',
+      top_box:e.top_box ?? clampPose(plan,{x:.5-offset,y:.5,zoom:1.4},true,e),
+      bottom_box:e.bottom_box ?? clampPose(plan,{x:.5+offset,y:.5,zoom:1.4},true,e),
+    }:{split_kind:undefined})})
   })
 }
 export function reverseShots(){
@@ -278,25 +292,43 @@ export function applyFraming(candidate:Entry, projectId:string, revision:string)
   update(()=>candidate)
 }
 export function keyframe() {
-  const {frame,draft}=get()
-  update(e=>e.mode==='crop'?manual(addKey(e,frame,draft?.point ?? pose(e,frame))):e)
+  const s=get()
+  const entry=current(s)
+  if(!entry||!s.project)return
+  const plan=s.project.plan, split=entry.mode==='split_stack', index=split?s.boxIndex:0
+  updateCamera(index,(camera,frame)=>{
+    const point=clampPose(plan,s.draft?.index===index?s.draft.point:pose(camera,frame),split,camera)
+    const {keyframes,interpolation}=addKey(camera,frame,point)
+    return {keyframes,interpolation}
+  })
+}
+function updateCamera(index:number, change:(camera:Entry,frame:number)=>Partial<Pose>&CameraMotion, immediate=true) {
+  const frame=get().frame
+  update(e=>{
+    if(e.mode==='blur_fit')return e
+    const camera=cameraEntry(e,index)
+    const {x,y,zoom,...motion}=change(camera,cameraFrame(e,index,frame))
+    const box={x:x??camera.x??.5,y:y??camera.y??.5,zoom:zoom??camera.zoom??1}
+    return manual(writeCamera(e,index,box,motion))
+  },immediate)
+}
+function writeCamera(e:Entry,index:number,box:Pose,motion:CameraMotion):Entry {
+  if(e.mode!=='split_stack')return {...e,...box,...motion}
+  if(e.split_kind==='cross_shot'){
+    const key=panelKey(index),panel=e[key]!
+    return {...e,[key]:{...panel,...motion,box}}
+  }
+  const key=panelBoxKey(index)
+  return {...e,[key]:{...e[key],...motion,...box}}
 }
 export function placement(p:Pose,index:number,draft=false,debounce=false) {
   const s=get(), e=current(s)
   if (!e || !s.project || e.mode==='blur_fit') return
-  const key=index?'bottom_panel':'top_panel'
-  const panel=e.split_kind==='cross_shot'?e[key]:undefined
-  const camera=panel?{...e,...panel,...panel.box,active_rect:panel.active_rect}:e
+  const camera=cameraEntry(e,index)
   const point=clampPose(s.project.plan,p,e.mode==='split_stack',camera)
   if (draft) { set({draft:{id:e.id,index,point}}); return }
-  if(panel){
-    const patch=panel.keyframes?.length&&interpolation(camera)!=='static'?
-      {keyframes:addKey(camera,resolvePanelFrame(e,key,s.frame),point).keyframes}:{box:point}
-    updateEntry({[key]:{...panel,...patch}})
-    return
-  }
-  update(row=>manual(row.mode==='split_stack'?{...row,[index?'bottom_box':'top_box']:point}
-    :interpolation(row)!=='static' && row.keyframes?.length?addKey(row,s.frame,point):{...row,...point}),!debounce)
+  updateCamera(index,(camera,frame)=>camera.keyframes?.length&&interpolation(camera)!=='static'?
+    {keyframes:addKey(camera,frame,point).keyframes}:point,!debounce)
 }
 export function preset(x:number) {
   const s=get()
@@ -306,12 +338,23 @@ export function preset(x:number) {
   const i=e.mode==='split_stack'?s.boxIndex:0
   placement({...transforms(e,s.frame)[i],x},i)
 }
-function trim(e:Entry,start:number,end:number):Entry {
+function trimCamera(e:Entry,start:number,end:number):Entry {
   const result={...e,start,end}
   if (!e.keyframes?.length || interpolation(e)==='static') return result
   const frames=interpolation(e)==='ease_in_out'?Array.from({length:end-start+1},(_,i)=>start+i):
     [...new Set([start,end,...e.keyframes.map(k=>Math.round(e.start+k.t_norm*(e.end-e.start))).filter(x=>x>=start&&x<=end)])].sort((a,b)=>a-b)
   return {...result,interpolation:'linear',keyframes:frames.map(f=>({...pose(e,f),t_norm:normalTime(result,f)}))}
+}
+function trim(e:Entry,start:number,end:number):Entry {
+  if(e.mode!=='split_stack'||e.split_kind==='cross_shot')return trimCamera(e,start,end)
+  let result={...e,start,end}
+  for(const index of [0,1]){
+    const camera=cameraEntry(e,index)
+    if(!camera.keyframes?.length)continue
+    const trimmed=trimCamera(camera,start,end)
+    result=writeCamera(result,index,basicPose(trimmed),{keyframes:trimmed.keyframes,interpolation:trimmed.interpolation})
+  }
+  return result
 }
 const newId=(entries:Entry[])=>entries.reduce((max,e)=>Math.max(max,e.id,...(e.merged_from_entries??[]).map(p=>p.id)),-1)+1
 export function split() {
@@ -323,9 +366,17 @@ export function split() {
 export function merge() {
   const s=get(), i=s.entries.findIndex(e=>e.id===s.selected), a=s.entries[i], b=s.entries[i+1]
   if (!canMerge(s) || !a || !b || b.start!==a.end+1) return
-  const ratio=(a.end-a.start)/Math.max(1,b.end-a.start)
-  replace([...s.entries.slice(0,i),manual({...a,end:b.end,
-    keyframes:a.keyframes?.map(k=>({...k,t_norm:k.t_norm*ratio}))}),...s.entries.slice(i+2)])
+  const ratio=(a.end-a.start)/(b.end-a.start)
+  let merged:Entry={...a,end:b.end,keyframes:a.keyframes?.map(k=>({...k,t_norm:k.t_norm*ratio}))}
+  if(a.mode==='split_stack'){
+    for(const index of [0,1]){
+      const camera=cameraEntry(a,index)
+      if(!camera.keyframes?.length)continue
+      merged=writeCamera(merged,index,basicPose(camera),
+        {keyframes:camera.keyframes.map(k=>({...k,t_norm:k.t_norm*ratio}))})
+    }
+  }
+  replace([...s.entries.slice(0,i),manual(merged),...s.entries.slice(i+2)])
 }
 export function deleteShot() {
   const s=get()
@@ -349,25 +400,55 @@ export function reset() {
     .map((b,i)=>({...trim(b,Math.max(b.start,e.start),Math.min(b.end,e.end)),id:newId(s.entries)+i}))
   if (pieces.length) replace(s.entries.flatMap(row=>row.id===e.id?pieces:[row]))
 }
-export const clearKeys=()=>{const s=get(); update(e=>manual({...e,...(e.keyframes?.length?pose(e,s.frame):basicPose(e)),keyframes:[],interpolation:'static'}))}
+export const clearKeys=()=>updateCamera(get().boxIndex,(e,f)=>({...pose(e,f),keyframes:[],interpolation:'static'}))
+export const deleteKey=(t:number)=>updateCamera(get().boxIndex,e=>({keyframes:e.keyframes?.filter(k=>k.t_norm!==t)}))
+export const setInterpolation=(value:Interpolation)=>updateCamera(get().boxIndex,(e,f)=>({
+  interpolation:value,...(value==='static'?pose(e,f):{})}))
+export function goToCameraKey(t:number) {
+  const s=get(),e=current(s)
+  if(!e)return
+  const camera=cameraEntry(e,s.boxIndex)
+  const target=Math.round(camera.start+t*(camera.end-camera.start))
+  if(e.split_kind!=='cross_shot'){go(target);return}
+  let best=e.start,bestDistance=Infinity
+  for(let f=e.start;f<=e.end;f++){
+    const distance=Math.abs(cameraFrame(e,s.boxIndex,f)-target)
+    if(distance<bestDistance||(distance===bestDistance&&Math.abs(f-s.frame)<Math.abs(best-s.frame))){
+      best=f;bestDistance=distance
+    }
+  }
+  go(best)
+}
 export const flag = () => update(e=>tag({...e,manual_flag:!e.manual_flag}))
-export const applySplitSuggestion = () => update(e=>e.flag_reason==='WIDE_TWO_SHOT'&&e.suggested_split_stack
-  ?manual({...e,...e.suggested_split_stack,mode:'split_stack'}):e)
+export const applySplitSuggestion = () => update(e=>e.suggested_split_stack
+  ?manual({...e,...e.suggested_split_stack,mode:'split_stack',split_kind:'same_shot'}):e)
 export function toggleTracking() {
   const s=get()
-  if(current(s)?.split_kind==='cross_shot')return
+  if(current(s)?.split_kind==='cross_shot'){
+    set({error:'Unmerge the reverse angles before choosing a tracking point.'});return
+  }
   if(current(s)&&!s.working&&!s.aiPreview)set({trackMode:!s.trackMode,trackHint:undefined,playing:false})
 }
+export function toggleMotion() {
+  const s=get(),e=current(s)
+  if(!e||e.mode==='blur_fit')return
+  const camera=cameraEntry(e,s.boxIndex)
+  if(!camera.keyframes?.length){if(!s.trackMode)toggleTracking();return}
+  const moving=interpolation(camera)!=='static'
+  const value=moving?'static':camera.motion_interpolation??'linear'
+  const previous=moving?interpolation(camera):camera.motion_interpolation
+  updateCamera(s.boxIndex,(camera,frame)=>({...pose(camera,frame),interpolation:value,motion_interpolation:previous}))
+}
 export function editNode(t:number,p:Pose) {
-  const plan=get().project?.plan
-  if(!plan)return
-  const position=clampPose(plan,p,false,current(get()))
-  update(e=>manual({...e,keyframes:e.keyframes?.map(k=>k.t_norm===t?{...k,...position}:k)}))
+  const s=get(),e=current(s),plan=s.project?.plan
+  if(!plan||!e)return
+  const position=clampPose(plan,p,e.mode==='split_stack',cameraEntry(e,s.boxIndex))
+  updateCamera(s.boxIndex,camera=>({keyframes:camera.keyframes?.map(k=>k.t_norm===t?{...k,...position}:k)}))
 }
 export async function trackObject(x:number,y:number) {
   const s=get(),e=current(s)
   if(!e||s.working||s.aiPreview)return
-  set({working:'Tracking object…',trackMode:false,trackHint:undefined,playing:false,error:undefined})
+  set({working:'Tracking objectâ€¦',trackMode:false,trackHint:undefined,playing:false,error:undefined})
   try {
     await flush()
     const result=await api<{revision:string;entry:Entry;keyframes:Keyframe[]}>('/api/shot/track-object','POST',
@@ -382,7 +463,7 @@ export async function trackObject(x:number,y:number) {
 export async function replan(style:Style) {
   const s=get()
   if(!s.project||s.working||s.aiPreview)return
-  set({working:'Updating camera paths…',playing:false,error:undefined})
+  set({working:'Updating camera pathsâ€¦',playing:false,error:undefined})
   try {
     await flush()
     const result=await api<{revision:string;plan:Plan;baseline:Entry[]}>('/api/replan','POST',{revision:version,style})
