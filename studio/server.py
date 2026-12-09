@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from pipeline.ai_editor import HandoffClickTrack, ResidentEditor, execute, fast_path, story_frame
+from pipeline.ai_editor import EditUnavailable, HandoffClickTrack, ResidentEditor, execute, fast_path, story_frame
 from pipeline.media import gpu_samples, peak_device, read, save
 from pipeline.export_size import estimate, observed_size
 from pipeline.geometry import compose, recover_detail
@@ -622,7 +622,7 @@ def create_app(path, *, project=None):
                 source,origin = project.proxy,project.proxy_origin
             try:
                 image,context,labels = story_frame(plan,plan["entries"],row,edit.frame,project.signals,
-                    lambda frame:project.read_frame(source,frame-origin,"ai-edit"))
+                    lambda frame:project.read_frame(source,frame-origin,"ai-edit"),prompt=edit.prompt,panel=edit.panel)
                 with gpu:
                     if project.job["state"] in {"running","cancelling"}:
                         raise HTTPException(409,"Visual AI editing is paused during export")
@@ -648,8 +648,8 @@ def create_app(path, *, project=None):
         except ValidationError:
             return respond("That edit would produce an invalid timeline.",choices=["Make static","Crop","Blur-Fit"])
         except ValueError as exc:
-            return respond(str(exc),choices=["Unmerge","Swap panels"] if row.get("split_kind")=="cross_shot"
-                           else ["Make static","Crop","Blur-Fit"])
+            fallback = ["Unmerge","Swap panels"] if row.get("split_kind")=="cross_shot" else ["Make static","Crop","Blur-Fit"]
+            return respond(str(exc),choices=exc.choices or fallback if isinstance(exc,EditUnavailable) else fallback)
         return respond(reply,rows,ids)
 
     def reverse_option(plan,entry,other_id):

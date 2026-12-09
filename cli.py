@@ -141,8 +141,8 @@ def run(source, options):
                         ("planning","qc_first_pass","vlm_critique")}}
 
             framing_stage = f"framing_{options.style}"
-            result = stage(f"{framing_stage}_v63",finish_plan)
-            timings[framing_stage] = timings.pop(f"{framing_stage}_v63")
+            result = stage(f"{framing_stage}_v63r2",finish_plan)
+            timings[framing_stage] = timings.pop(f"{framing_stage}_v63r2")
             director_stack.close()
             timings.update(result["timings"])
             ai = plan_contract(result["plan"]).model_dump(mode="json",exclude_none=True)

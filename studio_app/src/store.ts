@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { activateProject, api, at, basicPose, clampPose, interpolation, normalTime, pose, transforms } from './model'
+import { activateProject, api, at, basicPose, clampPose, interpolation, normalTime, pose, resolvePanelFrame, transforms } from './model'
 import type { Entry, SyncMode, Keyframe, Layout, Media, Plan, Pose, Project, Style } from './model'
 
 type Draft = { id: number; index: number; point: Pose; node?: number }
@@ -284,11 +284,15 @@ export function keyframe() {
 export function placement(p:Pose,index:number,draft=false,debounce=false) {
   const s=get(), e=current(s)
   if (!e || !s.project || e.mode==='blur_fit') return
-  const point=clampPose(s.project.plan,p,e.mode==='split_stack',e)
+  const key=index?'bottom_panel':'top_panel'
+  const panel=e.split_kind==='cross_shot'?e[key]:undefined
+  const camera=panel?{...e,...panel,...panel.box,active_rect:panel.active_rect}:e
+  const point=clampPose(s.project.plan,p,e.mode==='split_stack',camera)
   if (draft) { set({draft:{id:e.id,index,point}}); return }
-  if(e.split_kind==='cross_shot'){
-    const key=index?'bottom_panel':'top_panel'
-    updateEntry({[key]:{...e[key],box:point,interpolation:'static',keyframes:[]}})
+  if(panel){
+    const patch=panel.keyframes?.length&&interpolation(camera)!=='static'?
+      {keyframes:addKey(camera,resolvePanelFrame(e,key,s.frame),point).keyframes}:{box:point}
+    updateEntry({[key]:{...panel,...patch}})
     return
   }
   update(row=>manual(row.mode==='split_stack'?{...row,[index?'bottom_box':'top_box']:point}

@@ -189,8 +189,7 @@ def measure(entry, shot, plan, *, repair=False):
                              (xy[:,1]-height/2<top-.002) | (xy[:,1]+height/2>top+2*half_h+.002))
                 entry["clip_rate"] = float(np.mean(face_clip))
                 entry["shoulder_clip_rate"] = float(np.mean(body_clip)) if body_clip else 0.
-                if (np.mean((abs(xy[:,0]-center)+width*.43)>crop_width*.50+.003)>.08 or
-                        (body_clip and entry.get("shot_scale") in {"MS","WS"} and np.mean(body_clip)>.35)):
+                if entry["clip_rate"]>.08 or entry["shoulder_clip_rate"]>.35:
                     flags.append("EDGE_CLIP")
         else:
             options = np.linspace(ratio/2,1-ratio/2,41)

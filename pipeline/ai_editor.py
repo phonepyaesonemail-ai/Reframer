@@ -6,7 +6,7 @@ from fractions import Fraction
 from pathlib import Path
 import re
 from threading import Timer
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import cv2
 import numpy as np
@@ -80,6 +80,10 @@ class AIEditPlan(Strict):
 class EditUnavailable(ValueError):
     """The request cannot be applied to the current evidence or timeline."""
 
+    def __init__(self, message, choices=()):
+        super().__init__(message)
+        self.choices = choices
+
 
 def fast_path(prompt):
     command = re.sub(r"[^\w\s]", "", prompt.lower()).strip()
@@ -131,6 +135,8 @@ def response_schema(labels, prompt):
             definition["properties"] = {"op":properties["op"],**properties}
         if "track_id" in properties and labels:
             properties["track_id"].update(enum=list(labels))
+        if "top_track_id" in properties and labels:
+            properties["top_track_id"]["anyOf"][0].update(enum=list(labels))
     if re.search(r"\bmerge\b",prompt,re.I):
         # An explicit merge concerns adjacent timeline entries. Splitting the
         # active entry at a timecode would be a different operation.
@@ -188,15 +194,46 @@ class ResidentEditor:
                 self.timer.start()
 
 
-def story_frame(plan, rows, entry, frame, shots, read_frame):
+class VisibleTrack(NamedTuple):
+    shot_id: int
+    key: tuple
+    cast_id: str | None
+    shirt: str | None
+
+
+def shirt_color(image, face):
+    """Read a conservative color cue from the torso immediately under a face."""
+    x,y,right,bottom = face
+    w,h = right-x,bottom-y
+    left,right = max(0,x-w//4),min(image.shape[1],right+w//4)
+    top,stop = max(0,bottom+h//3),min(image.shape[0],bottom+h*2)
+    if stop-top<6 or right-left<6:
+        return None
+    hue,saturation,value = cv2.split(cv2.cvtColor(image[top:stop,left:right],cv2.COLOR_BGR2HSV))
+    color = (saturation>=65)&(value>=55)
+    red = color & ((hue<=11)|(hue>=169))
+    blue = color & (hue>=98)&(hue<=127)
+    green = color & (hue>=40)&(hue<=89)
+    gray = (saturation<48)&(value>=65)&(value<=218)
+    scores = {"red":red.mean(),"blue":blue.mean(),"green":green.mean(),"gray":gray.mean()}
+    best = max(scores,key=scores.get)
+    return best if scores[best]>=(.52 if best=="gray" else .24) else None
+
+
+def requested_merge(prompt):
+    match = re.search(r"\bmerge\b[^.!?]{0,45}?\b(next|following|previous|preceding)\s+(?:shot|angle)\b",prompt,re.I)
+    if match:
+        return "merge_next" if match[1].lower() in {"next","following"} else "merge_prev"
+    return None
+
+
+def story_frame(plan, rows, entry, frame, shots, read_frame, *, prompt="", panel=0):
     graph = plan.get("scene_graph",{})
     nodes = graph.get("nodes",[])
     sid = entry["shot_id"]
     cross = entry.get("split_kind")=="cross_shot"
-    main_panel = "top_panel"
+    main_panel = "bottom_panel" if panel==1 else "top_panel"
     if cross:
-        main_panel = next((key for key in ("top_panel","bottom_panel")
-                           if entry[key]["start"]<=frame<=entry[key]["end"]),main_panel)
         sid = entry[main_panel]["shot_id"]
     labels = {}
     next_id = 1
@@ -208,6 +245,7 @@ def story_frame(plan, rows, entry, frame, shots, read_frame):
         shot = shots[shot_id]
         native = resolve_panel_frame(row,panel_key,at) if panel_key else at
         image = cv2.resize(read_frame(native),size,interpolation=cv2.INTER_AREA)
+        pixels = image.copy()
         x,y,w,h = scaled_rect(plan,source,*size)
         groups = candidate_groups(shot)
         node = nodes[shot_id] if shot_id<len(nodes) else {}
@@ -238,7 +276,8 @@ def story_frame(plan, rows, entry, frame, shots, read_frame):
                 label = "[OTS]"
             else:
                 drawn.append(d["x"])
-                labels[next_id] = (shot_id,key,subject.get("cast_id"))
+                shirt = shirt_color(pixels,(a,b,c,f)) if key[0]=="faces" else None
+                labels[next_id] = VisibleTrack(shot_id,key,subject.get("cast_id"),shirt)
                 label = f"[{next_id}] "+(subject.get("cast_id") or "")
                 next_id += 1
                 cv2.rectangle(image,(a,b),(c,f),color,1)
@@ -264,12 +303,14 @@ def story_frame(plan, rows, entry, frame, shots, read_frame):
         other = "bottom_panel" if main_panel=="top_panel" else "top_panel"
         neighbor = (entry,frame,other,"Bottom panel" if other=="bottom_panel" else "Top panel")
     else:
-        for delta in (1,-1):
+        direction = requested_merge(prompt)
+        for delta in (-1,1) if direction=="merge_prev" else (1,-1):
             if not 0<=index+delta<len(rows):
                 continue
             row = rows[index+delta]
             ids = sorted((sid,row["shot_id"]))
-            if row.get("split_kind")!="cross_shot" and any(e["shots"]==ids for e in graph.get("edges",[])):
+            adjacent = row["start"]==entry["end"]+1 if delta==1 else row["end"]+1==entry["start"]
+            if adjacent and row.get("split_kind")!="cross_shot" and any(e["shots"]==ids for e in graph.get("edges",[])):
                 neighbor = (row,(row["start"]+row["end"])//2,None,"Next angle" if delta==1 else "Previous angle")
                 break
     context = f"Current shot {sid}, frame {frame}, layout {entry['mode']}."
@@ -282,16 +323,19 @@ def story_frame(plan, rows, entry, frame, shots, read_frame):
         context += f" {title} is shot {other_sid}."
     if cross:
         context += f" Top is shot {entry['top_panel']['shot_id']}; bottom is shot {entry['bottom_panel']['shot_id']}."
-    context += " Numbered tracks: "+(", ".join(f"[{n}] shot {s}, cast {cast or 'unknown'}"
-                                                for n,(s,_,cast) in labels.items()) or "none")+"."
-    if focus := next((n for n,(s,key,_) in labels.items()
-                      if s==sid and list(key)==entry.get("selected_track")),None):
+    context += " Numbered tracks: "+(", ".join(
+        f"[{n}] shot {ref.shot_id}, cast {ref.cast_id or 'unknown'}"
+        +(f", {ref.shirt} shirt cue" if ref.shirt else "") for n,ref in labels.items()) or "none")+"."
+    if focus := next((n for n,ref in labels.items()
+                      if ref.shot_id==sid and list(ref.key)==entry.get("selected_track")),None):
         context += f" The current selected track is [{focus}]."
     return cv2.imencode(".jpg",main,[cv2.IMWRITE_JPEG_QUALITY,90])[1].tobytes(), context, labels
 
 
 def trim(entry, start, end):
     result = {**entry,"start":start,"end":end}
+    if start==entry["start"] and end==entry["end"]:
+        return result
     if entry.get("keyframes") and entry.get("interpolation")!="static":
         frames = np.arange(start,end+1)
         write_path(result,frames,np.array([pose(entry,int(frame)) for frame in frames]))
@@ -337,18 +381,28 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
     changed = set()
     restored = set()
     reply = ""
+    merge_direction = requested_merge(prompt)
+    shirts = re.findall(r"\b(red|green|blue|gr[ae]y)[ -]+(?:(?:plaid|checkered|striped)\s+)?shirt\b",prompt,re.I)
+    shirts = [color.lower().replace("grey","gray") for color in shirts]
+    top_shirt = len(shirts)==1 and re.search(r"\b(?:on|in|at)\s+(?:the\s+)?top\b",prompt,re.I)
+    top_shot = None
 
     def replace(past, future):
         index = rows.index(past[0])
         rows[index:index+len(past)] = future
         changed.update(e["id"] for e in past+future)
 
-    def reframe(entry, op):
+    def reframe(entry, op, shirt=None):
         shot = shots[entry["shot_id"]]
+        if shirt:
+            matching = [n for n,ref in labels.items() if ref.shot_id==entry["shot_id"] and ref.shirt==shirt]
+            if len(matching)!=1:
+                raise EditUnavailable("Which visible subject should the crop follow?")
+            op = op.model_copy(update={"track_id":matching[0]})
         ref = labels.get(op.track_id)
-        if ref is None or ref[0]!=entry["shot_id"]:
+        if ref is None or ref.shot_id!=entry["shot_id"]:
             raise EditUnavailable("Choose a numbered subject visible in this source shot.")
-        key = ref[1]
+        key = ref.key
         group = [d for d in candidate_groups(shot).get(key,[]) if entry["start"]<=d["frame"]<=entry["end"]]
         if not group:
             raise EditUnavailable("That subject has no tracked observations in this part of the shot.")
@@ -364,21 +418,35 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
         solve_entry(entry,shot,group,h*9/16/w,float(Fraction(plan["fps"])),plan["style"],
                     {"zoom":zoom,"follow_mode":motion,
                      "gaze_direction":entry["gaze_direction"],"center":op.framing=="center"})
-        return f"Reframed on subject [{op.track_id}]."
+        return f"Reframed on cast {ref.cast_id}." if ref.cast_id else f"Reframed on subject [{op.track_id}]."
 
     for op in operations:
         if op=="reset to ai":
             pieces = [b for b in baseline if b["start"]<=row["end"] and b["end"]>=row["start"]]
-            if not pieces or any(b.get("split_kind")=="cross_shot" and
-                                 (b["start"]<row["start"] or b["end"]>row["end"]) for b in pieces):
-                raise EditUnavailable("Reset the full reverse-angle span from the AI baseline.")
+            first,last = row["start"],row["end"]
+            if row.get("merged_from_entries"):
+                last = row["merged_from_entries"][-1]["end"]
+                pieces = [b for b in baseline if b["start"]<=last and b["end"]>=first]
+            for b in pieces:
+                if b.get("merged_from_entries"):
+                    first = min(first,b["start"])
+                    last = max(last,b["merged_from_entries"][-1]["end"])
+            targets = [r for r in rows if r["start"]<=last and r["end"]>=first]
+            if (not pieces or not targets or targets[0]["start"]<first or targets[-1]["end"]>last):
+                raise EditUnavailable("Which complete shot span should I reset?")
+            old_ids = {r["id"] for r in targets}
+            available = {r["id"] for r in rows}-old_ids
             ident = next_id(rows)
-            pieces = [{**trim(deepcopy(b),max(b["start"],row["start"]),min(b["end"],row["end"])),"id":ident+i}
-                      for i,b in enumerate(pieces)]
-            replace([row],pieces)
+            restored_rows = []
+            for i,b in enumerate(pieces):
+                piece = trim(deepcopy(b),max(b["start"],first),min(b["end"],last))
+                if piece["id"] in available:
+                    piece["id"] = ident+i
+                restored_rows.append(piece)
+            replace(targets,restored_rows)
             return rows, sorted(changed), "Restored the AI framing for this span."
         if isinstance(op,ReverseSplit):
-            action = op.action
+            action = merge_direction if op.action.startswith("merge") and merge_direction else op.action
             if action.startswith("merge"):
                 i = rows.index(row)
                 j = i+(1 if action=="merge_next" else -1)
@@ -390,12 +458,29 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
                 if not edge or any(r.get("split_kind")=="cross_shot" for r in (a,b)):
                     raise EditUnavailable("Choose two sequential cuts with a verified reverse-angle pair.")
                 row = merged_entry(a,b,edge,graph["nodes"],op.sync)
-                if op.top_track_id is not None:
-                    ref = labels.get(op.top_track_id)
-                    if not ref or ref[0] not in (a["shot_id"],b["shot_id"]):
+                top_ref = None
+                if top_shirt:
+                    matches = [ref for ref in labels.values()
+                               if ref.shirt==shirts[0] and ref.shot_id in (a["shot_id"],b["shot_id"])]
+                    if len(matches)!=1:
+                        side = "next" if action=="merge_next" else "previous"
+                        raise EditUnavailable("Which reverse angle should go on top?",[
+                            f"Merge with the {side} shot and put the earlier shot on top",
+                            f"Merge with the {side} shot and put the later shot on top"])
+                    top_ref, = matches
+                elif op.top_track_id is not None:
+                    top_ref = labels.get(op.top_track_id)
+                    if not top_ref or top_ref.shot_id not in (a["shot_id"],b["shot_id"]):
                         raise EditUnavailable("Choose a numbered subject from either reverse angle.")
-                    if ref[0]==b["shot_id"]:
-                        swap_panels(row)
+                if top_ref:
+                    top_shot = top_ref.shot_id
+                    target = next((s for s in graph["nodes"][top_shot]["subjects"]
+                                   if (s["kind"],s["id"])==top_ref.key and s["front"] and not s["is_ots_occluder"]),None)
+                    if not target:
+                        raise EditUnavailable("Choose a visible front-facing subject for the top panel.")
+                    camera = row["top_panel" if top_shot==a["shot_id"] else "bottom_panel"]
+                    camera["box"]["x"] = target["x"]
+                    camera["cast_id"] = top_ref.cast_id
                 replace([a,b],[row])
                 reply = "Merged the reverse angles into a split-stack."
             elif action=="unmerge":
@@ -443,7 +528,7 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
         elif isinstance(op,ReframeTrack):
             if row.get("split_kind")=="cross_shot":
                 raise EditUnavailable("Unmerge the reverse-angle split before reframing a source track.")
-            reply = reframe(row,op)
+            reply = reframe(row,op,shirts[0] if len(shirts)==1 else None)
         elif op=="split here" or isinstance(op,SplitAndReframe):
             cut = (row["start"]+row["end"]+1)//2 if isinstance(op,SplitAndReframe) and op.at=="midpoint" else frame
             if not row["start"]<cut<=row["end"] or row.get("split_kind")=="cross_shot":
@@ -451,9 +536,10 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
             a,b = trim(row,row["start"],cut-1),trim(row,cut,row["end"])
             b.update(id=next_id(rows),real_cut=False)
             if isinstance(op,SplitAndReframe):
-                for piece,framing in zip((a,b),(op.first,op.second)):
+                colors = shirts if len(shirts)==2 else (None,None)
+                for piece,framing,color in zip((a,b),(op.first,op.second),colors):
                     if framing:
-                        reframe(piece,framing)
+                        reframe(piece,framing,color)
             for piece in (a,b):
                 piece.update(source="manual_ui",approved=False,framing_rationale="Preserve the framing selected in the AI Shot Editor.")
             replace([row],[a,b])
@@ -476,8 +562,12 @@ def execute(plan, entry_id, frame, operations, shots, baseline, labels, prompt, 
             apply_tags(e,e.get("qc_flags",[]))
     if row.get("split_kind")=="cross_shot" and any(
             isinstance(op,ReverseSplit) and op.action.startswith("merge") for op in operations):
-        if re.search(r"\b(?:next|later) (?:angle|shot) on top\b",prompt,re.I):
-            if row["top_panel"]["start"]<row["bottom_panel"]["start"]:
+        order = re.search(r"\b(next|later|earlier|previous) (?:angle|shot) on top\b",prompt,re.I)
+        if order and not top_shirt:
+            later = order[1].lower() in {"next","later"}
+            if later != (row["top_panel"]["start"]>row["bottom_panel"]["start"]):
                 swap_panels(row)
+        elif top_shot is not None and row["top_panel"]["shot_id"]!=top_shot:
+            swap_panels(row)
         reply = f"Merged the reverse angles with source shot {row['top_panel']['shot_id']} on top."
     return rows, sorted(changed), reply

@@ -105,10 +105,10 @@ export default function MonitorStage() {
       const overlayEntry=hover??entry
       const panelKey=state.boxIndex===1?'bottom_panel':'top_panel'
       const displayed=entry?.split_kind==='cross_shot'?resolvePanelFrame(entry,panelKey,state.frame):state.frame
-      const previous=state.aiPreview?at(state.entries,displayed):undefined
+      const previous=state.aiPreview?(at(state.entries,displayed)??at(state.entries,state.frame)):undefined
       drawSource(a,entry?.split_kind==='cross_shot'&&state.boxIndex===1&&second.current?second.current:v,
         project.plan,overlayEntry,hover?transforms(hover,state.frame):points,overlay?tracks:[],displayed,state.boxIndex,
-        previous,state.frame,!!state.aiPreview)
+        previous,!!state.aiPreview)
       const native=!state.aiPreview&&!state.playing&&!state.draft&&state.saving==='Saved'&&still?.frame===state.frame&&
         still.rev===state.committed&&still.project===project.id?still.image:undefined
       drawProgram(b,v,project.plan,entry,points,state.safe,native,second.current??undefined)

@@ -28,7 +28,8 @@ export default function InspectorPanel() {
       pair!==undefined?'Merge reverse split':'Steady, no zoom','Blur-Fit']
   const send=(text:string)=>{
     setPrompt(text)
-    if(text==='Merge reverse split')text=`Merge with source shot ${pair} as a reverse-angle split screen`
+    if(text==='Merge reverse split')
+      text=`Merge with the ${pair!==undefined&&pair<e.shot_id?'previous':'next'} shot as a reverse-angle split screen`
     if(text==='Focus other person'&&cast)text=`Focus on the other numbered person instead of cast ${cast}`
     void previewAI(text)
   }

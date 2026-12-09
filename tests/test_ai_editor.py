@@ -4,18 +4,103 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import sleep
+import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
+from pipeline.ai_editor import (AIEditPlan, NudgeCrop, ResidentEditor, SplitAndReframe, TrackFraming,
+                                VisibleTrack, adjust_camera, execute)
 from pipeline.director import request
 from pipeline.media import read, save
 from tests.studio_api_smoke import call, get, live, until
+from tests.test_reverse_angles import fixture
 from tests.verify_v6 import check_export, check_warm_clicks, samples
 
 WORK = Path("work/test_15m")
 ENDPOINT = "/api/shot/ai-edit/preview"
+
+
+class AIEditorTests(unittest.TestCase):
+    def test_rejects_absolute_coordinates(self):
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            AIEditPlan.model_validate({
+                "operations":[{"op":"reframe_track","track_id":1,"framing":"center",
+                               "zoom":"no_zoom","motion":"static","x":.42,"y":.5}],
+                "assistant_reply":"Centered the subject.","clarification_choices":[]})
+
+    def test_nudge_preserves_manual_panel_keyframes(self):
+        points = [dict(t_norm=0.,x=.4,y=.5,zoom=1.2),dict(t_norm=1.,x=.5,y=.5,zoom=1.2)]
+        top = dict(start=10,end=19,box=dict(x=.4,y=.5,zoom=1.2),keyframes=deepcopy(points))
+        row = dict(mode="split_stack",split_kind="cross_shot",split_sync_mode="parallel_stretch",
+                   start=10,end=29,top_panel=top,bottom_panel=deepcopy(top))
+        adjust_camera(row,14,NudgeCrop(op="nudge_crop",dx=.025,dy=0.,dzoom=0.,panel="top"),1)
+        self.assertEqual(top["keyframes"],[{**p,"x":p["x"]+.025} for p in points])
+        self.assertEqual(row["bottom_panel"]["keyframes"],points)
+
+    def test_reset_restores_reverse_pair_from_one_angle(self):
+        from pipeline.planner import plan
+
+        tracks = fixture()
+        baseline = plan(tracks)
+        paired, = baseline["entries"]
+        a,b = paired["merged_from_entries"]
+        sequential = {**baseline,"entries":[a,b]}
+        proposed,ids,_ = execute(sequential,b["id"],b["start"],["reset to ai"],tracks["shots"],
+                                 baseline["entries"],{},"reset to ai")
+        self.assertEqual(proposed,[paired])
+        self.assertEqual(ids,sorted([a["id"],b["id"]]))
+
+    def test_split_reframes_the_two_halves_independently(self):
+        tracks = fixture()
+        shot = tracks["shots"][0]
+        shot["faces"] += [{**d,"x":.35,"id":2,"cast_id":"C2"} for d in shot["faces"]]
+        row = dict(id=0,shot_id=0,start=shot["start"],end=shot["end"],mode="crop")
+        plan = {**tracks,"entries":[row],"style":"cinema_balanced"}
+        framing = TrackFraming(track_id=1,framing="center",zoom="no_zoom",motion="static")
+        op = SplitAndReframe(op="split_and_reframe",at="midpoint",first=framing,second=framing)
+        labels = {1:VisibleTrack(0,("faces",1),"C0","gray"),2:VisibleTrack(0,("faces",2),"C2","red")}
+        proposed,ids,_ = execute(plan,0,110,[op],tracks["shots"],[],labels,
+                                 "Start on the grey shirt then cut to the red shirt halfway")
+        self.assertEqual([(r["start"],r["end"],r["selected_track"][1]) for r in proposed],
+                         [(100,114,1),(115,130,2)])
+        self.assertEqual(ids,[0,1])
+
+    def test_five_minute_idle_timer_and_stale_expiry(self):
+        from contextlib import contextmanager
+
+        stopped = []
+
+        @contextmanager
+        def server(*args, **kwargs):
+            self.assertEqual(kwargs["image_tokens"],448)
+            try:
+                yield "http://127.0.0.1","local-model"
+            finally:
+                stopped.append(True)
+
+        result = {"choices":[{"message":{"content":json.dumps({"operations":[],
+            "assistant_reply":"Which actor?","clarification_choices":["Focus on [1]","Focus on [2]"]})}}]}
+        lock = Lock()
+        editor = ResidentEditor(lock)
+        with (patch("pipeline.ai_editor.local_server",server),
+              patch("pipeline.ai_editor.request",return_value=result),
+              patch("pipeline.ai_editor.Timer") as timer):
+            with lock:
+                editor.complete(WORK,b"jpeg","","Ambiguous request",{})
+                stale = editor.generation
+                editor.complete(WORK,b"jpeg","","Second request",{})
+                current = editor.generation
+            self.assertEqual(timer.call_args.args[0],300)
+            editor.expire(stale)
+            self.assertEqual(stopped,[])
+            editor.expire(current)
+            self.assertEqual(stopped,[True])
 
 
 def preview(base, doc, entry, prompt, frame=None):
@@ -56,19 +141,21 @@ def visual_checks(base, path):
     before = path.read_bytes()
     pair = next(e for e in doc["plan"]["entries"] if e["start"]==2338)
     a,b = pair["merged_from_entries"]
-    cast = doc["plan"]["scene_graph"]["nodes"][a["shot_id"]]["primary"]["cast_id"]
     sequential = preview(base,doc,pair,"unmerge")["proposed_entries"]
     doc = json.loads(call(base,"/api/plan","PUT",{"revision":doc["revision"],"entries":sequential})[1])
-    result = preview(base,doc,a,f"Focus on the front-facing actor {cast} with no zoom and a locked camera",2355)
+    result = preview(base,doc,a,"Focus on the man in the grey shirt with no zoom and a locked camera",2355)
     print("Visual reframe", {k:v for k,v in result.items() if k!="proposed_entries"},flush=True)
     assert result["used_backend"]=="qwen3-vl" and result["affected_ids"]==[a["id"]],result
     selected = next(e for e in result["proposed_entries"] if e["id"]==a["id"])
+    assert selected["selected_track"]==a["selected_track"]
     assert selected["zoom"]==1. and selected["interpolation"]=="static",(selected["zoom"],selected["interpolation"],selected.get("selected_track"))
-    result = preview(base,doc,a,"Merge this and the next shot as a split screen and put the person from the next angle on top",2355)
-    print("Visual merge", {k:v for k,v in result.items() if k!="proposed_entries"},flush=True)
-    merged = result["proposed_entries"]
-    proposed = next(e for e in merged if e["id"]==a["id"])
-    assert proposed["top_panel"]["shot_id"]==b["shot_id"] and proposed["bottom_panel"]["shot_id"]==a["shot_id"]
+    for direction,row,frame in (("next",a,2355),("previous",b,2425)):
+        result = preview(base,doc,row,f"Merge this with the {direction} shot as a split screen and put the red plaid shirt on top",frame)
+        print("Visual merge",direction,{k:v for k,v in result.items() if k!="proposed_entries"},flush=True)
+        merged = result["proposed_entries"]
+        assert merged,result
+        proposed = next(e for e in merged if e["id"]==a["id"])
+        assert proposed["top_panel"]["shot_id"]==b["shot_id"] and proposed["bottom_panel"]["shot_id"]==a["shot_id"]
     result = preview(base,doc,a,"Follow his hands throughout the shot",2355)
     print("Visual handoff", {k:v for k,v in result.items() if k!="proposed_entries"},flush=True)
     assert result["handoff"]=="click_track" and not result["proposed_entries"],result
@@ -98,7 +185,7 @@ def native_checks(path):
         def shot_rows():
             return read(path)["entries"]
 
-        def submit(prompt):
+        def submit(prompt, selector=".ai-actions"):
             press("e")
             assert js("document.activeElement.id==='ai-edit-prompt'")
             js(f"""(() => {{
@@ -107,11 +194,20 @@ def native_checks(path):
                 p.dispatchEvent(new Event('input',{{bubbles:true}}));
                 p.form.requestSubmit();
             }})()""")
-            until(lambda:js("!!document.querySelector('.ai-actions')"),15)
+            until(lambda:js(f"!!document.querySelector({selector!r})"),15)
 
         until(lambda:js("Array.from(document.querySelectorAll('video')).filter(v=>v.readyState>=2).length===2"),30)
+        js("""(() => {
+            const c=document.querySelector('canvas[aria-label="Source framing canvas"]').getContext('2d');
+            const stroke=c.strokeRect;
+            c.strokeRect=function(...args) {
+                if(this.getLineDash().join(',')==='6,4') window.studioSawGhost=true;
+                return stroke.apply(this,args);
+            };
+        })()""")
         submit("swap panels")
         assert shot_rows()==initial
+        until(lambda:js("window.studioSawGhost===true"),5)
         js("document.querySelector('button[aria-label=Play]').click()")
         until(lambda:js("!document.querySelector('audio').paused"),10)
         positions = js("Array.from(document.querySelectorAll('video')).map(v=>v.currentTime)")
@@ -139,6 +235,20 @@ def native_checks(path):
         until(lambda:shot_rows()==accepted,10)
         press("c")
         until(lambda:js("!!document.querySelector('[aria-label^=\"Apply Merge reverse shot\"]')"),20)
+        js("""(() => {
+            const fetchOriginal=window.fetch;
+            window.fetch=function(url,options) {
+                if(!String(url).includes('/api/shot/ai-edit/preview')) return fetchOriginal(url,options);
+                window.fetch=fetchOriginal;
+                return Promise.resolve(new Response(JSON.stringify({
+                    proposed_entries:[],affected_ids:[],assistant_reply:'Click the hands to track them.',
+                    clarification_choices:[],handoff:'click_track',used_backend:'qwen3-vl',latency_ms:1
+                }),{headers:{'Content-Type':'application/json'}}));
+            };
+        })()""")
+        submit("Follow his hands",".tracking-cursor")
+        assert js("document.querySelector('.track-hint')?.textContent.includes('Click the hands')")
+        press("Escape")
         press("z",True)
         until(lambda:shot_rows()==initial,10)
 
@@ -150,7 +260,8 @@ def verify_baseline(plan):
     output = WORK/"vertical_v6.mp4"
     metrics = check_export(plan,output)
     entries = plan["entries"]
-    assert all(e.get("clip_rate",0)==0 and e["zoom"]==1. for e in entries
+    assert all(e["clip_rate"]==0 and e["zoom"]==1. and
+               all(p["zoom"]==1. for p in e.get("keyframes",[])) for e in entries
                if e["mode"]=="crop" and e.get("shot_scale") in {"ECU","CU","MS"})
     pair = next(e for e in entries if e.get("split_kind")=="cross_shot")
     assert (pair["start"],pair["end"],pair["flag_reason"])==(2338,2467,"REVERSE_SHOT_MERGE")

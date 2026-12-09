@@ -1,6 +1,6 @@
 import { useRef } from 'react'
 import type { PointerEvent, RefObject } from 'react'
-import { activeArea, box, clamp, transforms } from './model'
+import { activeArea, box, clamp, pose, transforms } from './model'
 import type { Entry, Plan, Pose, Rect, Track } from './model'
 import { current, editNode, go, placement, trackObject, useStudio } from './store'
 
@@ -26,28 +26,31 @@ function project(r:Rect,f:Rect,plan:Plan):Rect {
   return { x:f.x+r.x/plan.width*f.w, y:f.y+r.y/plan.height*f.h,
     w:r.w/plan.width*f.w, h:r.h/plan.height*f.h }
 }
+function panelEntry(entry:Entry,index:number):Entry {
+  const panel=index?entry.bottom_panel:entry.top_panel
+  return panel?{...entry,...panel,...panel.box,active_rect:panel.active_rect}:entry
+}
 export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:Plan,e:Entry|undefined,
                            points:Pose[],tracks:Track[],frame:number,selected:number,
-                           previous?:Entry,outputFrame=frame,staged=false) {
+                           previous?:Entry,staged=false) {
   const {ctx,w,h}=surface(canvas), viewport=fit(w,h,plan.width/plan.height)
   if(video.readyState>=2) ctx.drawImage(video,viewport.x,viewport.y,viewport.w,viewport.h)
-  const activeRect=activeArea(plan,e),area=project(activeRect,viewport,plan)
+  const activeRect=activeArea(plan,e&&panelEntry(e,selected)),area=project(activeRect,viewport,plan)
   ctx.setLineDash([4,4]);ctx.strokeStyle='#ffffff50';ctx.strokeRect(area.x,area.y,area.w,area.h);ctx.setLineDash([])
   if (!e) return
-  const areaFor=(entry:Entry,i:number)=>{
-    const panel=i?entry.bottom_panel:entry.top_panel
-    return panel?{...entry,active_rect:panel.active_rect}:entry
-  }
-  const boxes=points.map((p,i)=>project(box(plan,p,e.mode==='split_stack'?9/8:9/16,areaFor(e,i)),viewport,plan))
+  const boxes=points.map((p,i)=>project(box(plan,p,e.mode==='split_stack'?9/8:9/16,panelEntry(e,i)),viewport,plan))
   ctx.fillStyle='#080b12a0';ctx.beginPath();ctx.rect(viewport.x,viewport.y,viewport.w,viewport.h)
   if(boxes.length===1) {ctx.rect(boxes[0].x,boxes[0].y,boxes[0].w,boxes[0].h);ctx.fill('evenodd')}
   if(previous){
-    const sid=(selected===1?e.bottom_panel:e.top_panel)?.shot_id??e.shot_id
+    const sid=panelEntry(e,selected).shot_id
     ctx.strokeStyle='#e5edf980';ctx.lineWidth=1.4;ctx.setLineDash([6,4])
     const ghosts=previous.mode==='blur_fit'?[project(activeArea(plan,previous),viewport,plan)]:
-      transforms(previous,previous.split_kind==='cross_shot'?outputFrame:frame).flatMap((p,i)=>{
-        const panel=i?previous.bottom_panel:previous.top_panel
-        return panel&&panel.shot_id!==sid?[]:[project(box(plan,p,previous.mode==='split_stack'?9/8:9/16,areaFor(previous,i)),viewport,plan)]
+      previous.mode==='crop'?[project(box(plan,pose(previous,frame),9/16,previous),viewport,plan)]:
+      [0,1].flatMap(i=>{
+        const prior=panelEntry(previous,i)
+        if(prior.shot_id!==sid)return []
+        const point=previous.split_kind==='cross_shot'?pose(prior,frame):i?previous.bottom_box:previous.top_box
+        return point?[project(box(plan,point,9/8,prior),viewport,plan)]:[]
       })
     for(const r of ghosts)ctx.strokeRect(r.x,r.y,r.w,r.h)
     ctx.setLineDash([]);ctx.lineWidth=1
@@ -114,7 +117,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     if(!found || ev.button!==0)return
     const {s,p,f,x,y}=found,e=current(s)
     if(!e || s.working || s.aiPreview)return
-    const area=project(activeArea(p,e),f,p)
+    const area=project(activeArea(p,panelEntry(e,s.boxIndex)),f,p)
     if(s.trackMode) {
       if(x>=area.x&&x<=area.x+area.w&&y>=area.y&&y<=area.y+area.h) {
         void trackObject((x-area.x)/area.w,(y-area.y)/area.h)
@@ -140,7 +143,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
       }
     }
     const points=transforms(e,s.frame)
-    const boxes=points.map(point=>project(box(p,point,e.mode==='split_stack'?9/8:9/16,e),f,p))
+    const boxes=points.map((point,i)=>project(box(p,point,e.mode==='split_stack'?9/8:9/16,panelEntry(e,i)),f,p))
     const distances=boxes.map(b=>Math.hypot(x-(b.x+b.w/2),y-(b.y+b.h/2)))
     const preferred=boxes[s.boxIndex]
     const corner=(b:Rect)=>Math.min(...[b.x,b.x+b.w].flatMap(px=>[b.y,b.y+b.h].map(py=>Math.hypot(x-px,y-py))))
@@ -159,7 +162,8 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     let point:Pose
     if(d.resize)point={...d.point,zoom:clamp(d.point.zoom*d.distance/Math.max(1,Math.hypot(x-d.center.x,y-d.center.y)),1,1.4)}
     else {
-      const area=project(activeArea(p,current(v.s)),f,p)
+      const entry=current(v.s)
+      const area=project(activeArea(p,entry&&panelEntry(entry,d.index)),f,p)
       const suggested=d.point.x+(x-d.start.x)/area.w
       const snap=[.25,.5,.75].find(t=>Math.abs(t-suggested)<.013)
       point={...d.point,x:snap??suggested,y:d.point.y+(y-d.start.y)/area.h}
