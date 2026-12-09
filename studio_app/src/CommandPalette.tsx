@@ -37,6 +37,7 @@ export default function CommandPalette() {
     {label:'Manual split-stack',shortcut:'4',run:()=>setLayout('split_stack',true)},
     {label:'Blur-fit',shortcut:'5',run:()=>setLayout('blur_fit',true)},
     {label:'Crop layout',run:()=>setLayout('crop')},
+    {label:'AI Shot Editor',shortcut:'E',run:()=>document.getElementById('ai-edit-prompt')?.focus()},
     {label:'Add or update keyframe',shortcut:'K',run:keyframe},
     {label:'Clear keyframes',run:clearKeys},
     {label:'Split at playhead',shortcut:'S',run:split},

@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { applySplitSuggestion, approve, deleteShot, flag, go, history, keyframe, navigate, preset, reset, setLayout, split, toggleTracking, useStudio } from './store'
+import { acceptAI, discardAI, applySplitSuggestion, approve, deleteShot, flag, go, history, keyframe, navigate, preset, reset, setLayout, split, toggleTracking, useStudio } from './store'
 
 export default function useHotkeys() {
   useEffect(()=>{
@@ -10,10 +10,13 @@ export default function useHotkeys() {
         event.preventDefault();useStudio.setState({palette:s.palette?undefined:'commands'});return
       }
       if(key==='escape'){
+        if(!s.palette&&!s.exportOpen&&!s.projectPicker&&(s.aiPreview||s.aiWorking)){event.preventDefault();discardAI();return}
         useStudio.setState(s.palette?{palette:undefined}:s.exportOpen?{exportOpen:false}:
-          s.projectPicker?{projectPicker:false}:{trackMode:false});return
+          s.projectPicker?{projectPicker:false}:{trackMode:false,trackHint:undefined});return
       }
       if(s.palette||s.exportOpen||element?.closest('input,textarea,select,[contenteditable=true]')||event.altKey)return
+      if(key==='enter' && !ctrl && s.aiPreview){event.preventDefault();acceptAI();return}
+      if(s.aiPreview && !['p','l',',','.','[',']','arrowup','arrowdown','e'].includes(key))return
       if(ctrl){
         if(key==='z'||key==='y'){event.preventDefault();history(key==='z'&&!event.shiftKey)}
         return
@@ -24,6 +27,7 @@ export default function useHotkeys() {
         l:()=>useStudio.setState({loop:!s.loop}),',':()=>{useStudio.setState({playing:false});go(s.frame-1)},
         '.':()=>{useStudio.setState({playing:false});go(s.frame+1)},k:keyframe,s:split,
         c:()=>document.getElementById('compare-framings')?.click(),t:toggleTracking,f:flag,delete:deleteShot,'?':()=>useStudio.setState({palette:'help'}),
+        e:()=>document.getElementById('ai-edit-prompt')?.focus(),
         n:()=>navigate(event.shiftKey?-1:1,true),a:approve,r:reset,'$':applySplitSuggestion,
         '[':()=>navigate(-1),']':()=>navigate(1),arrowup:()=>navigate(-1),arrowdown:()=>navigate(1),
       }

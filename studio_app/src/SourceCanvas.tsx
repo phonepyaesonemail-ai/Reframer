@@ -27,15 +27,34 @@ function project(r:Rect,f:Rect,plan:Plan):Rect {
     w:r.w/plan.width*f.w, h:r.h/plan.height*f.h }
 }
 export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:Plan,e:Entry|undefined,
-                           points:Pose[],tracks:Track[],frame:number,selected:number) {
+                           points:Pose[],tracks:Track[],frame:number,selected:number,
+                           previous?:Entry,outputFrame=frame,staged=false) {
   const {ctx,w,h}=surface(canvas), viewport=fit(w,h,plan.width/plan.height)
   if(video.readyState>=2) ctx.drawImage(video,viewport.x,viewport.y,viewport.w,viewport.h)
   const activeRect=activeArea(plan,e),area=project(activeRect,viewport,plan)
   ctx.setLineDash([4,4]);ctx.strokeStyle='#ffffff50';ctx.strokeRect(area.x,area.y,area.w,area.h);ctx.setLineDash([])
-  if (!e || !points.length) return
-  const boxes=points.map(p=>project(box(plan,p,e.mode==='split_stack'?9/8:9/16,e),viewport,plan))
+  if (!e) return
+  const areaFor=(entry:Entry,i:number)=>{
+    const panel=i?entry.bottom_panel:entry.top_panel
+    return panel?{...entry,active_rect:panel.active_rect}:entry
+  }
+  const boxes=points.map((p,i)=>project(box(plan,p,e.mode==='split_stack'?9/8:9/16,areaFor(e,i)),viewport,plan))
   ctx.fillStyle='#080b12a0';ctx.beginPath();ctx.rect(viewport.x,viewport.y,viewport.w,viewport.h)
   if(boxes.length===1) {ctx.rect(boxes[0].x,boxes[0].y,boxes[0].w,boxes[0].h);ctx.fill('evenodd')}
+  if(previous){
+    const sid=(selected===1?e.bottom_panel:e.top_panel)?.shot_id??e.shot_id
+    ctx.strokeStyle='#e5edf980';ctx.lineWidth=1.4;ctx.setLineDash([6,4])
+    const ghosts=previous.mode==='blur_fit'?[project(activeArea(plan,previous),viewport,plan)]:
+      transforms(previous,previous.split_kind==='cross_shot'?outputFrame:frame).flatMap((p,i)=>{
+        const panel=i?previous.bottom_panel:previous.top_panel
+        return panel&&panel.shot_id!==sid?[]:[project(box(plan,p,previous.mode==='split_stack'?9/8:9/16,areaFor(previous,i)),viewport,plan)]
+      })
+    for(const r of ghosts)ctx.strokeRect(r.x,r.y,r.w,r.h)
+    ctx.setLineDash([]);ctx.lineWidth=1
+  }
+  if(staged && e.mode==='blur_fit'){
+    ctx.strokeStyle='#00d4ff';ctx.lineWidth=2;ctx.strokeRect(area.x,area.y,area.w,area.h);ctx.lineWidth=1
+  }
   if(tracks.length) {
     const nearest=new Map<number,Track>()
     tracks.forEach((d,i)=>{if(Math.abs(d.frame-frame)<=1) nearest.set((d as Track & {id?:number}).id??i,d)})
@@ -83,7 +102,7 @@ export function drawSource(canvas:HTMLCanvasElement,video:HTMLVideoElement,plan:
 
 export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElement>}) {
   const drag=useRef<{index:number;point:Pose;start:{x:number;y:number};resize:boolean;distance:number;center:{x:number;y:number};node?:number}>()
-  const trackMode=useStudio(s=>s.trackMode),working=useStudio(s=>s.working)
+  const trackMode=useStudio(s=>s.trackMode),working=useStudio(s=>s.working),trackHint=useStudio(s=>s.trackHint)
   const locate=(ev:PointerEvent<HTMLCanvasElement>)=>{
     const r=ev.currentTarget.getBoundingClientRect()
     const s=useStudio.getState(),p=s.project?.plan
@@ -94,7 +113,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     const found=locate(ev)
     if(!found || ev.button!==0)return
     const {s,p,f,x,y}=found,e=current(s)
-    if(!e || s.working)return
+    if(!e || s.working || s.aiPreview)return
     const area=project(activeArea(p,e),f,p)
     if(s.trackMode) {
       if(x>=area.x&&x<=area.x+area.w&&y>=area.y&&y<=area.y+area.h) {
@@ -160,7 +179,7 @@ export default function SourceCanvas({canvas}:{canvas:RefObject<HTMLCanvasElemen
     <canvas aria-label="Source framing canvas" ref={canvas} className={trackMode?'tracking-cursor':''} onPointerDown={down}
       onPointerMove={e=>move(e)} onPointerUp={e=>move(e,true)} onPointerCancel={()=>{drag.current=undefined;useStudio.setState({draft:undefined})}} />
     {(trackMode||working==='Tracking object…')&&<div className="track-hint" role="status">
-      {working?<><i/>{working}</>:'Choose the object in the source frame'}
+      {working?<><i/>{working}</>:trackHint??'Choose the object in the source frame'}
     </div>}
   </div>
 }

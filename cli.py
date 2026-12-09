@@ -2,14 +2,13 @@ import argparse
 import gc
 import json
 import os
-import subprocess
 import sys
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
-from pipeline.media import read, save
+from pipeline.media import gpu_samples, peak_device, read, save
 from pipeline.schemas import RunReport
 from pipeline.timeline import frame_count
 
@@ -46,23 +45,6 @@ def timed(timings, name, step, *args):
     timings[name] = round(perf_counter()-start, 3)
     print(f"{name} finished in {timings[name]:.3f}s", flush=True)
     return result
-
-
-@contextmanager
-def gpu_samples(work, *, append=False):
-    with (work/"gpu_samples_v6.csv").open("ab" if append else "wb") as out:
-        monitor = subprocess.Popen(["nvidia-smi","--query-gpu=memory.used,utilization.gpu",
-                                    "--format=csv,noheader,nounits","-lms","250"],stdout=out)
-        try:
-            yield
-        finally:
-            monitor.terminate()
-            monitor.wait()
-
-
-def peak_device(work):
-    gpu = [line.split(",") for line in (work/"gpu_samples_v6.csv").read_text().splitlines()]
-    return max((int(row[0]) for row in gpu if row[0].strip().isdigit()),default=0)
 
 
 def run(source, options):
@@ -144,6 +126,9 @@ def run(source, options):
             tracks = stage("vlm_director",lambda:direct(tracks,folder,work/"director_v6.log",
                            options.director_endpoint,options.director_model,checkpoint.journal("vlm_director"),
                            backend=complete))
+            from pipeline.text_guard import confirm_cached_text
+            tracks = stage("ocr_confirmation",lambda:confirm_cached_text(tracks,folder))
+            build_scene_graph(tracks)
             tracks = tracks_contract(tracks).model_dump(mode="json",exclude_none=True)
             save(work/"tracks_v6.json",tracks)
 
@@ -156,8 +141,8 @@ def run(source, options):
                         ("planning","qc_first_pass","vlm_critique")}}
 
             framing_stage = f"framing_{options.style}"
-            result = stage(f"{framing_stage}_v62r6",finish_plan)
-            timings[framing_stage] = timings.pop(f"{framing_stage}_v62r6")
+            result = stage(f"{framing_stage}_v63",finish_plan)
+            timings[framing_stage] = timings.pop(f"{framing_stage}_v63")
             director_stack.close()
             timings.update(result["timings"])
             ai = plan_contract(result["plan"]).model_dump(mode="json",exclude_none=True)
@@ -175,7 +160,13 @@ def run(source, options):
                     save(work/"reframe_plan_v5.json",prior)
                     if (work/"reframe_plan_ai.json").is_file():
                         save(work/"reframe_plan_ai_v5.json",read(work/"reframe_plan_ai.json"))
-                if edited:
+                if options.replace_baseline:
+                    backup = work/"reframe_plan_prev_backup.json"
+                    if not backup.exists():
+                        backup.write_bytes(plan_path.read_bytes())
+                    if (work/"reframe_plan_style.json").exists():
+                        save(work/"reframe_plan_style.json",ai)
+                elif edited:
                     from time import time_ns
 
                     save(work/f"reframe_plan_edit_backup_{time_ns()}.json",prior)
@@ -286,6 +277,8 @@ def main():
     parser.add_argument("--workers-io",type=int,default=2,help="Concurrent batch input probes")
     parser.add_argument("--benchmark-ai",action="store_true",
                         help="Export the complete AI plan separately and retain Studio edits")
+    parser.add_argument("--replace-baseline",action="store_true",
+                        help="Back up the active plan once and replace it with the new AI baseline")
     parser.add_argument("--director-endpoint", help="Alternate loopback OpenAI-compatible VLM server")
     parser.add_argument("--director-model", default="Qwen3-VL-8B-Instruct",
                         help="Model name for an alternate director server")

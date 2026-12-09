@@ -6,6 +6,8 @@ from statistics import median
 
 import numpy as np
 
+from .text_guard import confirmed_wide_text
+
 
 def is_ots_occluder(track, subjects):
     others = [s for s in subjects if s is not track and s["front"]]
@@ -58,7 +60,7 @@ def summarize(shot):
             distinct.append(s)
     primary = distinct[0] if distinct else None
     backs = [s for s in subjects if s["is_ots_occluder"]]
-    if shot.get("has_wide_text"):
+    if confirmed_wide_text(shot):
         grammar = "TITLE_OR_TEXT"
     elif primary and backs:
         back = max(backs,key=lambda s:s["samples"]*s["w"]*s["h"])

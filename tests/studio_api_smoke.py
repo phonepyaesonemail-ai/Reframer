@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 import uvicorn
 
@@ -51,7 +51,7 @@ def call(base,path,method="GET",body=None,headers=None,expected=200):
     request=Request(base+path,method=method,data=json.dumps(body).encode() if body is not None else None,
                     headers={"Content-Type":"application/json",**(headers or {})})
     try:
-        response=urlopen(request,timeout=20)
+        response=build_opener(ProxyHandler({})).open(request,timeout=20)
     except HTTPError as exc:
         response=exc
     with response as r:

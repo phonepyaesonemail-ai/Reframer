@@ -96,6 +96,7 @@ class TextRegion(Contract):
     w: Unit
     h: Unit
     text: str = ""
+    recognition_confidence: Unit | None = None
     role: Literal["title_card","subtitle","lower_third","other"] = "other"
 
     @model_validator(mode="before")
@@ -235,6 +236,7 @@ class PlanEntry(SplitBox):
     split_sync_mode: Literal["lip_sync_turn","parallel_stretch","condense_beat"] | None = None
     top_panel: PanelSource | None = None
     bottom_panel: PanelSource | None = None
+    ots_override: bool = False
     merged_from_entries: list[dict] | None = None
     id: Frame
     shot_id: Frame
@@ -261,8 +263,10 @@ class PlanEntry(SplitBox):
         if times!=sorted(set(times)):
             raise ValueError("Keyframe times must be unique and strictly increasing")
         if self.split_kind=="cross_shot":
-            a,b = self.top_panel,self.bottom_panel
-            if (self.mode!="split_stack" or not a or not b or not self.split_sync_mode or
+            if not self.top_panel or not self.bottom_panel:
+                raise ValueError("Cross-shot split requires both panel sources")
+            a,b = sorted((self.top_panel,self.bottom_panel),key=lambda p:p.start)
+            if (self.mode!="split_stack" or not self.split_sync_mode or
                 a.end+1!=b.start or a.shot_id+1!=b.shot_id or self.start!=a.start or
                 len(self.merged_from_entries or [])!=2):
                 raise ValueError("Cross-shot split requires two consecutive panel sources and restore entries")
@@ -289,7 +293,7 @@ class ReframePlan(VideoGeometry):
         for entry in self.entries:
             if entry.id in ids or entry.start<cursor or entry.end>=self.first+self.frames:
                 raise ValueError("Timeline IDs must be unique and source spans ordered and disjoint")
-            if entry.split_kind=="cross_shot" and entry.bottom_panel.end>=self.first+self.frames:
+            if entry.split_kind=="cross_shot" and max(entry.top_panel.end,entry.bottom_panel.end)>=self.first+self.frames:
                 raise ValueError("Panel source extends outside the analyzed span")
             ids.add(entry.id)
             cursor = entry.end+1

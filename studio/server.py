@@ -9,14 +9,16 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Literal
 from urllib.parse import urlencode, urlsplit
+from urllib.error import URLError
 
 import cv2
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from pipeline.media import read, save
+from pipeline.ai_editor import HandoffClickTrack, ResidentEditor, execute, fast_path, story_frame
+from pipeline.media import gpu_samples, peak_device, read, save
 from pipeline.export_size import estimate, observed_size
 from pipeline.geometry import compose, recover_detail
 from pipeline.planner import plan as make_plan
@@ -55,6 +57,14 @@ class TrackObject(BaseModel):
 class Replan(BaseModel):
     revision: str
     style: Style
+
+
+class AIEdit(BaseModel):
+    revision: str
+    id: int
+    frame: int
+    prompt: str = Field(min_length=1,max_length=600)
+    panel: Literal[0,1] = 0
 
 
 class MediaResponse(FileResponse):
@@ -100,6 +110,8 @@ class StudioProject:
         self.read_lock = Lock()
         self.readers = {}
         self.tracker = None
+        self.gpu = None
+        self.editor = None
         self.closed = Event()
         self.media = {"proxy":"pending","waveform":"pending"}
         self.workers = []
@@ -129,7 +141,13 @@ class StudioProject:
             self.background(self.build_proxy)
         self.background(self.build_waveform)
         if self.tracks and self.tracks.get("version",1)>=5:
-            self.tracker.warm()
+            def warm():
+                with self.gpu:
+                    if not self.closed.is_set() and not self.editor.server:
+                        future = self.tracker.warm()
+                        if future:
+                            future.result()
+            self.background(warm)
 
     def read_frame(self,path,frame,kind,*,pixel_format="bgr24"):
         with self.read_lock:
@@ -162,10 +180,13 @@ class StudioProject:
                         "-vf","scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
                         "-c:v","h264_nvenc","-preset","p1","-rc","vbr","-cq","23","-g","12","-bf","0",
                         "-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-movflags","+faststart",partial]
-                    try:
-                        run_ffmpeg([*args[:2],"-hwaccel","cuda",*args[2:]],temp,self.closed)
-                    except RuntimeError:
-                        run_ffmpeg(args,temp,self.closed)
+                    with self.gpu:
+                        self.editor.close()
+                        self.tracker.evict()
+                        try:
+                            run_ffmpeg([*args[:2],"-hwaccel","cuda",*args[2:]],temp,self.closed)
+                        except RuntimeError:
+                            run_ffmpeg(args,temp,self.closed)
                     partial.replace(self.proxy)
                     save(stamp,self.fingerprint)
             self.media["proxy"]="ready"
@@ -257,14 +278,21 @@ class StudioProject:
             with self.lock:
                 self.job["estimate"] = observed_size(prediction,done,total,size)
         try:
-            try:
-                self.tracker.begin_export()
-                backend = render(plan,output,options.normalize_audio,progress,cancel,options.quality,
-                                 sharpen_zoom=options.sharpen_zoom,observed=observed)
-            finally:
-                self.tracker.end_export()
+            with self.gpu:
+                self.editor.close()
+                try:
+                    self.tracker.begin_export()
+                    if cancel.is_set():
+                        raise RenderCancelled()
+                    with gpu_samples(self.work,filename="studio_export_gpu.csv"):
+                        backend = render(plan,output,options.normalize_audio,progress,cancel,options.quality,
+                                         sharpen_zoom=options.sharpen_zoom,observed=observed)
+                finally:
+                    self.tracker.end_export()
             size = output.stat().st_size
             status={"state":"complete","percent":100,"eta":0,"output":str(output),"backend":backend,
+                    "peak_device_mib":peak_device(self.work,filename="studio_export_gpu.csv"),
+                    "seconds":round(perf_counter()-begun,3),
                     "estimate":{**prediction,"bytes":size,"low_bytes":size,"high_bytes":size,
                                 "actual_bytes":size}}
         except RenderCancelled:
@@ -280,6 +308,16 @@ class StudioProject:
                 raise HTTPException(409,"Complete an export first")
         os.startfile(str(self.work.resolve()))
         return {"opened":True}
+
+
+def baseline_plan(project, plan):
+    for name in ("reframe_plan_style.json","reframe_plan_ai.json"):
+        path = project.work/name
+        if path.is_file():
+            saved = read(path)
+            if all(saved.get(k)==plan.get(k) for k in ("style","source","first","frames")):
+                return saved
+    return plan
 
 
 def checked_plan(project, expected):
@@ -388,7 +426,13 @@ def preserve_edits(previous, fresh):
 def create_app(path, *, project=None):
     initial = project or StudioProject(path)
     tracker = TrackerWorker()
-    initial.tracker = tracker
+    gpu = Lock()
+    editor = ResidentEditor(gpu)
+
+    def attach(project):
+        project.tracker,project.editor,project.gpu = tracker,editor,gpu
+
+    attach(initial)
     opened = {initial.work.name:initial}
     access = Lock()
 
@@ -415,7 +459,7 @@ def create_app(path, *, project=None):
                 except (OSError,ValueError,KeyError) as exc:
                     raise HTTPException(422,"Cannot open project") from exc
                 opened[project] = candidate
-                candidate.tracker = tracker
+                attach(candidate)
                 candidate.prepare()
             return opened[project]
 
@@ -431,7 +475,9 @@ def create_app(path, *, project=None):
                 for worker in project.workers:
                     worker.join(timeout=3)
                 project.close_readers()
-            tracker.close()
+            with gpu:
+                editor.close()
+                tracker.close()
 
     app=FastAPI(lifespan=lifespan)
     app.state.project=initial
@@ -451,11 +497,7 @@ def create_app(path, *, project=None):
     def metadata(project: StudioProject = Depends(resolve_project)):
         with project.lock:
             plan=read(project.path)
-        original=next((project.work/name for name in ("reframe_plan_style.json","reframe_plan_ai.json")
-                       if (project.work/name).is_file()),project.path)
-        if read(original).get("style")!=plan.get("style"):
-            original=project.work/"reframe_plan_ai.json"
-        baseline=read(original)["entries"] if original.is_file() else plan["entries"]
+        baseline=baseline_plan(project,plan)["entries"]
         qc=project.work/"qc_report.json"
         cast={}
         cast_by_track = {
@@ -528,8 +570,12 @@ def create_app(path, *, project=None):
         if project.media["proxy"]=="ready":
             source,origin = project.proxy,project.proxy_origin
         try:
-            keyframes = project.tracker.track(source,entry,(edit.seed_t_norm,edit.seed_x_norm,edit.seed_y_norm),
-                                              plan,origin)
+            with gpu:
+                if project.job["state"] in {"running","cancelling"}:
+                    raise RuntimeError("Object tracking is paused during export")
+                editor.close()
+                keyframes = tracker.track(source,entry,(edit.seed_t_norm,edit.seed_x_norm,edit.seed_y_norm),
+                                          plan,origin)
         except (RuntimeError,ValueError,OSError) as exc:
             raise HTTPException(422,str(exc)) from exc
         with project.lock, plan_lock(project.path):
@@ -542,6 +588,69 @@ def create_app(path, *, project=None):
             apply_tags(new_entry,[])
             new = {**previous,"entries":[new_entry if e["id"]==edit.id else e for e in rows]}
             return {"revision":persist(project,previous,new),"entry":new_entry,"keyframes":keyframes}
+
+    @app.post("/api/shot/ai-edit/preview")
+    def ai_edit(edit: AIEdit, project: StudioProject = Depends(resolve_project)):
+        started = perf_counter()
+        plan = checked_plan(project,edit.revision)
+        row = next((e for e in plan["entries"] if e["id"]==edit.id),None)
+        if row is None or not row["start"]<=edit.frame<=row["end"]:
+            raise HTTPException(422,"Choose a shot at the current playhead")
+        command = fast_path(edit.prompt)
+        local = command is not None
+        labels = {}
+        backend = "local" if local else "qwen3-vl"
+
+        def respond(reply, rows=(), ids=(), choices=(), handoff=None):
+            return dict(proposed_entries=rows,affected_ids=ids,assistant_reply=reply,
+                        clarification_choices=choices,handoff=handoff,used_backend=backend,
+                        latency_ms=round((perf_counter()-started)*1000,2))
+
+        def handoff(instruction):
+            if row.get("split_kind")=="cross_shot":
+                return respond("Unmerge the split to track an object on an individual source shot.",
+                               choices=["Unmerge","Swap panels"])
+            return respond(instruction,handoff="click_track")
+
+        if local:
+            operations = [command]
+        else:
+            if not project.signals:
+                raise HTTPException(409,"Matching tracking data is required for visual edits")
+            source,origin = render_source(plan)
+            if project.media["proxy"]=="ready":
+                source,origin = project.proxy,project.proxy_origin
+            try:
+                image,context,labels = story_frame(plan,plan["entries"],row,edit.frame,project.signals,
+                    lambda frame:project.read_frame(source,frame-origin,"ai-edit"))
+                with gpu:
+                    if project.job["state"] in {"running","cancelling"}:
+                        raise HTTPException(409,"Visual AI editing is paused during export")
+                    tracker.evict()
+                    decision = editor.complete(project.work,image,context,edit.prompt,labels)
+            except (URLError, OSError, TimeoutError, RuntimeError, ValidationError, KeyError, IndexError) as exc:
+                raise HTTPException(503,f"Visual AI edit unavailable: {exc}") from exc
+            operations = decision.operations
+            if not operations:
+                choices = decision.clarification_choices
+                if len(choices)<2:
+                    return respond("Which edit should I preview?",choices=["Make static","Crop","Blur-Fit"])
+                return respond(decision.assistant_reply,choices=choices)
+            if transfer := next((op for op in operations if isinstance(op,HandoffClickTrack)),None):
+                return handoff(transfer.instruction)
+        try:
+            baseline = plan["entries"]
+            if command=="reset to ai":
+                baseline = baseline_plan(project,plan)["entries"]
+            rows,ids,reply = execute(plan,edit.id,edit.frame,operations,project.signals,baseline,labels,
+                                     edit.prompt,edit.panel)
+            plan_contract({**plan,"entries":rows})
+        except ValidationError:
+            return respond("That edit would produce an invalid timeline.",choices=["Make static","Crop","Blur-Fit"])
+        except ValueError as exc:
+            return respond(str(exc),choices=["Unmerge","Swap panels"] if row.get("split_kind")=="cross_shot"
+                           else ["Make static","Crop","Blur-Fit"])
+        return respond(reply,rows,ids)
 
     def reverse_option(plan,entry,other_id):
         from pipeline.editorial import merged_entry

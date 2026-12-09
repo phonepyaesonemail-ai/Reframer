@@ -4,6 +4,10 @@ import type { Entry, SyncMode, Keyframe, Layout, Media, Plan, Pose, Project, Sty
 
 type Draft = { id: number; index: number; point: Pose; node?: number }
 type History = { past: Entry[][]; future: Entry[][] }
+type AIResponse = {
+  proposed_entries: Entry[]; affected_ids: number[]; assistant_reply: string
+  clarification_choices: string[]; handoff?: 'click_track'; used_backend: string; latency_ms: number
+}
 type State = {
   project?: Project; media?: Media; entries: Entry[]; selected?: number; frame: number
   seek?: { frame: number; nonce: number }; playing: boolean; loop: boolean; boxIndex: number
@@ -12,12 +16,13 @@ type State = {
   hoverEntry?:Entry; draft?: Draft; history: History; motionTrail: boolean; trackMode: boolean; working?: string
   palette?: 'commands' | 'help'; exportOpen: boolean; sharpenZoom: boolean; exportPreset: 'mezzanine'|'high'|'lossless'
   projectPicker: boolean; committed: string
+  aiReply?: AIResponse; aiPreview?: Entry[]; aiWorking: boolean; trackHint?: string
 }
 export const useStudio = create<State>(() => ({
   entries: [], frame: 0, playing: false, loop: false, boxIndex: 0, speed: 1, volume: .75,
   muted: false, overlay: false, safe: false, scope: 'flagged', filter: '', saving: 'Saved',
   history: { past: [], future: [] }, motionTrail:false, trackMode:false, exportOpen:false,
-  sharpenZoom:false, exportPreset:'mezzanine', projectPicker:false, committed:'',
+  sharpenZoom:false, exportPreset:'mezzanine', projectPicker:false, committed:'', aiWorking:false,
 }))
 const get = useStudio.getState, set = useStudio.setState
 let version = '', dirty = false, timer: ReturnType<typeof setTimeout> | undefined
@@ -25,6 +30,8 @@ let inflight: Promise<void> | undefined
 let nonce = 0
 
 export const current = (s: State) => s.entries.find(e => e.id === s.selected)
+export const playbackEntries = (s: State) => s.aiPreview ?? s.entries
+export const playbackEntry = (s: State) => at(playbackEntries(s),s.frame)
 export const canDeleteShot = (s: State) => s.selected!==undefined&&!s.working
 export function canMerge(s: State) {
   const index = s.entries.findIndex(e=>e.id===s.selected)
@@ -48,7 +55,8 @@ export async function load(id?:string) {
     const frame = e?.start ?? project.plan.first
     set({ project, media:project.media, entries, frame, selected:e?.id,
       seek:{frame,nonce:++nonce}, committed:version,
-      trackMode:false, playing:false, filter:'', draft:undefined, error:undefined,
+      trackMode:false, trackHint:undefined, aiPreview:undefined, aiReply:undefined, aiWorking:false,
+      playing:false, filter:'', draft:undefined, error:undefined,
       history:{past:[],future:[]} })
   } catch (error) { set({ error:String(error) }) }
   finally { set({working:undefined}) }
@@ -87,10 +95,47 @@ function queue(immediate = true) {
 }
 function replace(entries: Entry[], immediate=true) {
   const s=get()
-  if(s.working)return
+  if(s.working||s.aiPreview)return
   set({entries, ...selection(entries,s.frame), draft:undefined,
     history:{past:[...s.history.past.slice(-99),s.entries],future:[]}})
   queue(immediate)
+}
+let aiRequest = 0
+export async function previewAI(prompt: string) {
+  const s=get(), entry=current(s)
+  if (!entry || !prompt.trim() || s.working || s.draft || s.frame<entry.start || s.frame>entry.end) return
+  const token=++aiRequest
+  set({aiWorking:true,aiReply:undefined,aiPreview:undefined,hoverEntry:undefined,
+    playing:false,trackMode:false,trackHint:undefined,error:undefined})
+  try {
+    await flush()
+    const rev=version
+    const result=await api<AIResponse>('/api/shot/ai-edit/preview','POST',
+      {revision:rev,id:entry.id,frame:s.frame,prompt:prompt.trim(),panel:s.boxIndex})
+    const now=get()
+    if(token!==aiRequest || now.project!==s.project || version!==rev || now.saving!=='Saved'
+       || now.selected!==entry.id || now.frame!==s.frame || now.draft) return
+    const rows=result.proposed_entries
+    set({aiReply:result, aiPreview:rows.length?rows:undefined,
+      ...(result.handoff==='click_track'?{trackMode:true,trackHint:result.assistant_reply}:{})})
+    if(rows.length)go(s.frame)
+  } catch(error) {
+    if(token===aiRequest)set({error:String(error)})
+  } finally {
+    if(token===aiRequest)set({aiWorking:false})
+  }
+}
+export function discardAI() {
+  ++aiRequest
+  set({aiPreview:undefined,aiReply:undefined,aiWorking:false,playing:false})
+  go(get().frame)
+}
+export function acceptAI() {
+  const s=get()
+  if(!s.aiPreview || s.working)return
+  set({aiPreview:undefined,aiReply:undefined,playing:false})
+  replace(s.aiPreview)
+  go(get().frame)
 }
 function update(fn: (e:Entry) => Entry, immediate=true) {
   const s=get(), selected=current(s)
@@ -121,17 +166,18 @@ function selection(entries:Entry[],frame:number,backward=false) {
 export function go(frame: number) {
   const s=get()
   if (!s.entries.length) return
-  const target=selection(s.entries,Math.round(frame),frame<s.frame)
-  set({...target,seek:{frame:target.frame,nonce:++nonce},draft:undefined})
+  const target=selection(playbackEntries(s),Math.round(frame),frame<s.frame)
+  set({...target,selected:at(s.entries,target.frame)?.id??s.selected,
+    seek:{frame:target.frame,nonce:++nonce},draft:undefined})
 }
 export function tick(frame: number) {
   const s=get()
   if(frame===s.frame||!s.entries.length)return
-  const row = at(s.entries,frame)
+  const row = at(playbackEntries(s),frame)
   if(row) {
-    set({frame,selected:row.id})
+    set({frame,selected:at(s.entries,frame)?.id??s.selected})
   } else {
-    if(frame>s.entries.at(-1)!.end)set({playing:false})
+    if(frame>playbackEntries(s).at(-1)!.end)set({playing:false})
     go(frame)
   }
 }
@@ -147,7 +193,7 @@ export function approve() {
 }
 export function history(undo: boolean) {
   const s=get(), {past,future}=s.history
-  if(s.working)return
+  if(s.working||s.aiPreview)return
   const entries=undo?past.at(-1):future[0]
   if (!entries) return
   const target=selection(entries,s.frame)
@@ -213,7 +259,7 @@ export function unmerge(){
 export function syncMode(mode:SyncMode){
   const e=current(get())
   if(!e?.top_panel||!e.bottom_panel)return
-  const a=e.top_panel,b=e.bottom_panel
+  const [a,b]=[e.top_panel,e.bottom_panel].sort((a,b)=>a.start-b.start)
   const end=mode==='condense_beat'?a.start+Math.max(a.end-a.start,b.end-b.start):b.end
   updateEntry({split_sync_mode:mode,end,editorial_decision:e.editorial_decision&&{...e.editorial_decision,
     cut_reason:`Paired source shots ${a.shot_id} and ${b.shot_id} using ${mode.replaceAll('_',' ')}.`}})
@@ -306,7 +352,7 @@ export const applySplitSuggestion = () => update(e=>e.flag_reason==='WIDE_TWO_SH
 export function toggleTracking() {
   const s=get()
   if(current(s)?.split_kind==='cross_shot')return
-  if(current(s)&&!s.working)set({trackMode:!s.trackMode,playing:false})
+  if(current(s)&&!s.working&&!s.aiPreview)set({trackMode:!s.trackMode,trackHint:undefined,playing:false})
 }
 export function editNode(t:number,p:Pose) {
   const plan=get().project?.plan
@@ -316,8 +362,8 @@ export function editNode(t:number,p:Pose) {
 }
 export async function trackObject(x:number,y:number) {
   const s=get(),e=current(s)
-  if(!e||s.working)return
-  set({working:'Tracking object…',trackMode:false,playing:false,error:undefined})
+  if(!e||s.working||s.aiPreview)return
+  set({working:'Tracking object…',trackMode:false,trackHint:undefined,playing:false,error:undefined})
   try {
     await flush()
     const result=await api<{revision:string;entry:Entry;keyframes:Keyframe[]}>('/api/shot/track-object','POST',
@@ -331,7 +377,7 @@ export async function trackObject(x:number,y:number) {
 }
 export async function replan(style:Style) {
   const s=get()
-  if(!s.project||s.working)return
+  if(!s.project||s.working||s.aiPreview)return
   set({working:'Updating camera paths…',playing:false,error:undefined})
   try {
     await flush()

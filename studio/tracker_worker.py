@@ -91,6 +91,11 @@ class TrackerWorker:
             future = self.executor.submit(self._evict)
         future.result()
 
+    def evict(self):
+        with self.lock:
+            future = self.executor.submit(self._evict)
+        future.result()
+
     def end_export(self):
         with self.lock:
             self.exports -= 1

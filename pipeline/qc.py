@@ -6,6 +6,7 @@ import numpy as np
 from .geometry import active_rect, pose
 from .planner import energy_profiles, occupancy, subject_path
 from .subjects import candidate_groups
+from .text_guard import confirmed_wide_text
 
 PENALTIES = {"OTS_TARGET_REPAIRED":0,"EDGE_CLIP":25,"EMPTY_RISK":22,"WIDE_SMALL_SUBJECT":16,"FAST_PAN":18,
              "MICRO_CUT":20,"LOW_CONF":15,"HEADROOM_BAD":20,"TEXT_CLIP":20,"WIDE_TWO_SHOT":18,
@@ -39,7 +40,7 @@ def validate_split_stack(entry,plan):
     cross = entry.get("split_kind")=="cross_shot"
     if cross:
         panels = [entry["top_panel"],entry["bottom_panel"]]
-        if not any(edge["shots"]==[p["shot_id"] for p in panels]
+        if not any(edge["shots"]==sorted(p["shot_id"] for p in panels)
                    for edge in plan.get("scene_graph",{}).get("edges",[])):
             raise ValueError("The two source shots are not a reverse-angle pair")
     else:
@@ -52,7 +53,8 @@ def validate_split_stack(entry,plan):
         subjects = node.get("subjects",[])
         fronts = [s for s in subjects if s["front"] and not s["is_ots_occluder"]]
         backs = [s for s in subjects if s["back"] or s["is_ots_occluder"]]
-        if node and not cross and node["front_count"]<2 and backs:
+        guarded = cross or not entry.get("ots_override")
+        if guarded and node and not cross and node["front_count"]<2 and backs:
             raise ValueError("This angle has fewer than two front-facing subjects. Use a reverse-angle pair.")
         if node and cross and not fronts:
             raise ValueError("A reverse-angle panel must show a front-facing subject")
@@ -60,7 +62,7 @@ def validate_split_stack(entry,plan):
         camera = panel_camera(panel)
         for f in range(panel["start"],panel["end"]+1) if panel.get("keyframes") else [panel["start"]]:
             x,y,zoom = pose(camera,f)
-            if backs and min(abs(s["x"]-x) for s in backs)<min((abs(s["x"]-x) for s in fronts),default=.12):
+            if guarded and backs and min(abs(s["x"]-x) for s in backs)<min((abs(s["x"]-x) for s in fronts),default=.12):
                 raise ValueError("This panel targets a foreground back. Choose the front-facing subject.")
         boxes.append(box_rect(w,h,9/8,*pose(camera,panel["start"])))
         if fronts:
@@ -148,9 +150,9 @@ def measure(entry, shot, plan, *, repair=False):
     if suggestion:
         flags.append("WIDE_TWO_SHOT")
         entry["suggested_split_stack"] = suggestion
-    direction = entry.get("direction") or {}
-    protected = entry.get("has_wide_text") or direction.get("shot_intent")=="title_or_text"
-    for name in ("subject_coverage_ratio","empty_space_ratio","coverage_score"):
+    protected = confirmed_wide_text(shot)
+    for name in ("subject_coverage_ratio","empty_space_ratio","coverage_score","clip_rate",
+                 "shoulder_clip_rate","eyeline_in_band"):
         entry.pop(name,None)
     if entry["mode"]=="crop":
         path = np.array([pose(entry,int(f)) for f in frames])
@@ -180,11 +182,13 @@ def measure(entry, shot, plan, *, repair=False):
                     l,r = sorted(p[0] for p in d["shoulders"])
                     boundary = center[i]-crop_width[i]/2
                     left_loss,right_loss = max(0,boundary-l),max(0,r-boundary-crop_width[i])
-                    oversized = entry.get("shot_scale") in {"ECU","CU"} and r-l>ratio
+                    oversized = entry.get("shot_scale") in {"ECU","CU","MS"} and r-l>ratio
                     body_clip.append(abs(left_loss-right_loss)>.04*crop_width[i] if oversized else
                                      max(left_loss,right_loss)>.005)
-                entry["clip_rate"] = max(float(np.mean(abs(xy[:,0]-center)+width/2>.46*crop_width)),
-                                         float(np.mean(body_clip)) if body_clip else 0.)
+                face_clip = ((abs(xy[:,0]-center)+width/2>crop_width/2+.002) |
+                             (xy[:,1]-height/2<top-.002) | (xy[:,1]+height/2>top+2*half_h+.002))
+                entry["clip_rate"] = float(np.mean(face_clip))
+                entry["shoulder_clip_rate"] = float(np.mean(body_clip)) if body_clip else 0.
                 if (np.mean((abs(xy[:,0]-center)+width*.43)>crop_width*.50+.003)>.08 or
                         (body_clip and entry.get("shot_scale") in {"MS","WS"} and np.mean(body_clip)>.35)):
                     flags.append("EDGE_CLIP")
@@ -199,7 +203,8 @@ def measure(entry, shot, plan, *, repair=False):
         if np.any(np.abs(np.diff(path[:,0]))*fps>.76):
             flags.append("FAST_PAN")
         for region in shot.get("text_regions",[]):
-            if not isinstance(region,dict) or region.get("frame") is None or region.get("role")=="other":
+            if (region.get("frame") is None or region.get("role")=="other"
+                    or not region.get("text") or (region.get("recognition_confidence") or 0)<.80):
                 continue
             index = region["frame"]-frames[0]
             if not 0<=index<len(frames):

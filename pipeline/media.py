@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 
@@ -26,6 +27,24 @@ def streams(path):
 def duration_seconds(path):
     return subprocess.check_output([tool("ffprobe"),"-v","error","-show_entries","format=duration",
                                     "-of","default=nw=1:nk=1",str(path)],text=True).strip()
+
+
+@contextmanager
+def gpu_samples(work, *, append=False, filename="gpu_samples_v6.csv"):
+    with (work/filename).open("ab" if append else "wb") as out:
+        monitor = subprocess.Popen(["nvidia-smi","--query-gpu=memory.used,utilization.gpu",
+                                    "--format=csv,noheader,nounits","-lms","250"],stdout=out,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
+        try:
+            yield
+        finally:
+            monitor.terminate()
+            monitor.wait()
+
+
+def peak_device(work, *, filename="gpu_samples_v6.csv"):
+    rows = [line.split(",") for line in (work/filename).read_text().splitlines()]
+    return max((int(row[0]) for row in rows if row[0].strip().isdigit()),default=0)
 
 
 def seconds(frame, fps):

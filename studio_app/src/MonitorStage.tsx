@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { AudioLines, ChevronLeft, ChevronRight, Crosshair, Pause, Play, Repeat, Route, ScanFace, Volume2, VolumeX } from 'lucide-react'
-import { api, projectUrl, resolvePanelFrame, timecode, transforms } from './model'
+import { api, at, projectUrl, resolvePanelFrame, timecode, transforms } from './model'
 import type { Track } from './model'
-import { current, go, tick, useStudio } from './store'
+import { current, go, playbackEntries, playbackEntry, tick, useStudio } from './store'
 import SourceCanvas, { drawSource } from './SourceCanvas'
 import { drawProgram } from './ProgramCanvas'
 
 export default function MonitorStage() {
   const video=useRef<HTMLVideoElement>(null),source=useRef<HTMLCanvasElement>(null),program=useRef<HTMLCanvasElement>(null)
   const second=useRef<HTMLVideoElement>(null),sound=useRef<HTMLAudioElement>(null)
-  const cross=useStudio(s=>current(s)?.split_kind==='cross_shot')
+  const cross=useStudio(s=>playbackEntry(s)?.split_kind==='cross_shot')
+  const staged=useStudio(s=>!!s.aiPreview)
   const project=useStudio(s=>s.project),media=useStudio(s=>s.media)
   const origin=media?.frame_origin??0
   const seek=useStudio(s=>s.seek),playing=useStudio(s=>s.playing),loop=useStudio(s=>s.loop)
@@ -29,7 +30,7 @@ export default function MonitorStage() {
     return()=>{alive=false}
   },[selected,overlay,project?.id])
   useEffect(()=>{
-    if(playing||entryId===undefined||!project||!committed||saving!=='Saved')return
+    if(staged||playing||entryId===undefined||!project||!committed||saving!=='Saved')return
     let active=true
     const image=new Image()
     const timer=window.setTimeout(()=>{
@@ -37,7 +38,7 @@ export default function MonitorStage() {
       image.src=projectUrl(`/api/program/${entryId}/${frame}?rev=${committed}&sharpen=${sharpening}`,project.id)
     },140)
     return()=>{active=false;clearTimeout(timer);image.onload=null}
-  },[playing,entryId,project,frame,committed,saving,sharpening])
+  },[staged,playing,entryId,project,frame,committed,saving,sharpening])
   useEffect(()=>{
     const v=video.current
     if(v){v.playbackRate=speed;v.volume=volume;v.muted=cross||muted}
@@ -73,15 +74,15 @@ export default function MonitorStage() {
       if(!master.seeking && requested.current!==undefined && Math.abs(master.currentTime*project.fps+origin-requested.current)<.75)
         requested.current=undefined
       if(!s.playing||!s.loop)loopShot=undefined
-      if(s.playing && s.loop && loopShot===undefined)loopShot=s.selected
+      if(s.playing && s.loop && loopShot===undefined)loopShot=playbackEntry(s)?.id
       if(!master.seeking && !master.paused && requested.current===undefined){
         const active=origin+Math.floor(master.currentTime*project.fps + .0001)
-        const e=s.entries.find(e=>e.id===loopShot)
+        const e=playbackEntries(s).find(e=>e.id===loopShot)
         if(e && active>e.end)go(e.start)
         else tick(active)
       }
       const state=useStudio.getState()
-      const entry=current(state)
+      const entry=playbackEntry(state)
       if(entry?.split_kind==='cross_shot'){
         for(const [key,decoder] of [['top_panel',v],['bottom_panel',second.current]] as const){
           if(!decoder||decoder.readyState<1)continue
@@ -95,14 +96,20 @@ export default function MonitorStage() {
           }else decoder.pause()
         }
       }
-      const token=`${v.currentTime}:${v.readyState}:${state.frame}`
+      const token=`${v.currentTime}:${v.readyState}:${second.current?.currentTime}:${second.current?.readyState}:${state.frame}`
       if(!dirty && token===lastKey)return
       dirty=false;lastKey=token
       const points=entry?transforms(entry,state.frame):[]
       if(state.draft?.id===entry?.id && state.draft)points[state.draft.index]=state.draft.point
-      const overlayEntry=state.hoverEntry??entry
-      drawSource(a,entry?.split_kind==='cross_shot'&&state.boxIndex===1&&second.current?second.current:v,project.plan,overlayEntry,state.hoverEntry?transforms(state.hoverEntry,state.frame):points,overlay?tracks:[],state.frame,state.boxIndex)
-      const native=!state.playing&&!state.draft&&state.saving==='Saved'&&still?.frame===state.frame&&
+      const hover=state.aiPreview?undefined:state.hoverEntry
+      const overlayEntry=hover??entry
+      const panelKey=state.boxIndex===1?'bottom_panel':'top_panel'
+      const displayed=entry?.split_kind==='cross_shot'?resolvePanelFrame(entry,panelKey,state.frame):state.frame
+      const previous=state.aiPreview?at(state.entries,displayed):undefined
+      drawSource(a,entry?.split_kind==='cross_shot'&&state.boxIndex===1&&second.current?second.current:v,
+        project.plan,overlayEntry,hover?transforms(hover,state.frame):points,overlay?tracks:[],displayed,state.boxIndex,
+        previous,state.frame,!!state.aiPreview)
+      const native=!state.aiPreview&&!state.playing&&!state.draft&&state.saving==='Saved'&&still?.frame===state.frame&&
         still.rev===state.committed&&still.project===project.id?still.image:undefined
       drawProgram(b,v,project.plan,entry,points,state.safe,native,second.current??undefined)
     }
@@ -125,7 +132,7 @@ export default function MonitorStage() {
       onError={()=>useStudio.setState({playing:false,error:'WebView could not decode the edit proxy.'})}/>
     <div className="monitor-grid">
       <div className="monitor"><header><span className="light" /> Source <span>16:9</span></header><SourceCanvas canvas={source} /></div>
-      <div className="monitor"><header><span className="light cyan" /> Program <span>9:16</span></header>
+      <div className="monitor"><header><span className="light cyan" /> {staged?'Program · AI Preview':'Program'} <span>9:16</span></header>
         <canvas aria-label="Vertical program preview" ref={program}/></div>
       {media?.proxy!=='ready' && <div className="proxy-notice"><AudioLines size={17}/>
         {media?.proxy==='error'?media.proxy_error||'Edit proxy failed':'Preparing NVENC edit proxy…'}</div>}

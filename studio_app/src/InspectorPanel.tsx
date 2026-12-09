@@ -1,11 +1,13 @@
-import { Check, ChevronDown, Crosshair, DiamondPlus, Flag, Focus, RotateCcw, ScanLine, Scissors, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import { Check, ChevronDown, Crosshair, DiamondPlus, Flag, Focus, RotateCcw, ScanLine, Scissors, Sparkles, Trash2 } from 'lucide-react'
 import { basicPose, interpolation, pose, timecode, transforms, words } from './model'
 import type { Interpolation, Pose } from './model'
 import FramingChoices from './FramingChoices'
-import { reverseShots,reverseMerge,unmerge,syncMode,applySplitSuggestion, approve, canDeleteShot, canMerge, clearKeys, current, deleteShot, flag, go, keyframe, merge, placement, preset, reset, restoreTimeline, setLayout, split, toggleTracking, updateEntry, useStudio } from './store'
+import { acceptAI, discardAI, previewAI, reverseShots,reverseMerge,unmerge,syncMode,applySplitSuggestion, approve, canDeleteShot, canMerge, clearKeys, current, deleteShot, flag, go, keyframe, merge, placement, preset, reset, restoreTimeline, setLayout, split, toggleTracking, updateEntry, useStudio } from './store'
 
 export default function InspectorPanel() {
   const s=useStudio(),e=current(s),project=s.project
+  const [prompt,setPrompt]=useState('')
   if(!e||!project)return <aside className="pane inspector">
     <div className="pane-heading"><Focus size={15}/> Inspector</div>
     <div className="empty">
@@ -20,9 +22,38 @@ export default function InspectorPanel() {
   const castMap=project.cast_by_track?.[e.shot_id]
   const cast=castMap ? (e.two_shot_tracks??(e.selected_track?.[0]==='faces'?[e.selected_track[1]]:[]))
     .map(id=>castMap[id]).filter(Boolean).join(' & ') : e.direction?.cast_id??project.cast[e.id]
+  const pair=reverseShots()[0]
+  const chips=isSplit ? ['Swap panels','No zoom',e.split_kind==='cross_shot'?'Unmerge':'Make static'] :
+    [(project.plan.scene_graph?.nodes[e.shot_id]?.front_count??0)>1?'Focus other person':'Make static',
+      pair!==undefined?'Merge reverse split':'Steady, no zoom','Blur-Fit']
+  const send=(text:string)=>{
+    setPrompt(text)
+    if(text==='Merge reverse split')text=`Merge with source shot ${pair} as a reverse-angle split screen`
+    if(text==='Focus other person'&&cast)text=`Focus on the other numbered person instead of cast ${cast}`
+    void previewAI(text)
+  }
   return <aside className="pane inspector">
     <div className="pane-heading"><Focus size={15}/> Inspector <span className="time">#{s.entries.indexOf(e)+1}</span></div>
     <div className="inspector-scroll">
+      <div className="inspector-section ai-editor">
+        <h3><Sparkles size={14}/> AI Shot Editor <kbd>E</kbd></h3>
+        <form onSubmit={event=>{event.preventDefault();send(prompt);document.getElementById('ai-edit-prompt')?.blur()}}>
+          <input id="ai-edit-prompt" aria-label="AI Shot Editor prompt" placeholder="Tell AI how to edit this shot…"
+            value={prompt} maxLength={600} onChange={event=>setPrompt(event.target.value)}/>
+          <button disabled={s.aiWorking||!!s.working||!prompt.trim()}>Preview</button>
+        </form>
+        <div className="ai-chips">
+          {(s.aiReply?.clarification_choices.length?s.aiReply.clarification_choices:chips).map(label=>
+            <button key={label} disabled={s.aiWorking||!!s.working} onClick={()=>send(label)}>{label}</button>)}
+        </div>
+        {s.aiWorking&&<p role="status">Preparing shot preview…</p>}
+        {s.aiReply&&<p role="status">{s.aiReply.assistant_reply}</p>}
+        {s.aiPreview&&<div className="ai-actions">
+          <button className="selected" onClick={acceptAI}>Accept <kbd>Enter</kbd></button>
+          <button onClick={discardAI}>Discard <kbd>Esc</kbd></button>
+        </div>}
+      </div>
+      <fieldset className="ai-existing-controls" disabled={!!s.aiPreview}>
       <div className="inspector-section"><h3>Framing</h3>
         <div className="segments">{(['Left','Center','Right'] as const).map((label,j)=><button key={label} onClick={()=>preset([.25,.5,.75][j])}>{label} <kbd>{j+1}</kbd></button>)}</div>
         <div className="segments layout-picker">
@@ -95,7 +126,8 @@ export default function InspectorPanel() {
         {e.needs_review&&<div className="warn">{e.editorial_decision?.review_prompt??e.risk_note}</div>}
         <div><strong>QC Risk Note</strong><p>{e.risk_note??'No QC concern detected.'}</p></div>
       </details>
+      </fieldset>
     </div>
-    <button className="approve" onClick={approve}><Check size={16}/> Approve & Next Flag <kbd>Space</kbd></button>
+    <button className="approve" disabled={!!s.aiPreview} onClick={approve}><Check size={16}/> Approve & Next Flag <kbd>Space</kbd></button>
   </aside>
 }

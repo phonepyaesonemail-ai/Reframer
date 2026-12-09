@@ -2,6 +2,19 @@
 from copy import deepcopy
 
 
+def set_sync(entry, mode):
+    a,b = sorted((entry["top_panel"],entry["bottom_panel"]),key=lambda p:p["start"])
+    entry["split_sync_mode"] = mode
+    entry["end"] = a["start"]+max(a["end"]-a["start"],b["end"]-b["start"]) if mode=="condense_beat" else b["end"]
+    if decision := entry.get("editorial_decision"):
+        decision["cut_reason"] = f"Paired source shots {a['shot_id']} and {b['shot_id']} using {mode.replace('_',' ')}."
+
+
+def swap_panels(entry):
+    top,bottom = ("top_panel","bottom_panel") if entry.get("split_kind")=="cross_shot" else ("top_box","bottom_box")
+    entry[top],entry[bottom] = entry[bottom],entry[top]
+
+
 def ledger(entry, shot, node):
     grammar = node["grammar"].replace("_"," ").title()
     rationale = entry["framing_rationale"]

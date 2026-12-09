@@ -18,7 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .intelligence import sampled_frames
 from .geometry import active_rect, composed_frame, framing_boxes
-from .planner import solve_entry
+from .planner import full_width_reason, solve_entry
+from .text_guard import confirmed_wide_text
 from .qc import CRITIQUE_FLAGS, measure
 from .subjects import candidate_groups, choose, rank
 from .schemas import Direction
@@ -53,7 +54,7 @@ def request(base, path, payload=None, timeout=120):
 
 
 @contextmanager
-def local_server(log_path, endpoint, model_name):
+def local_server(log_path, endpoint, model_name, *, image_tokens=384):
     if endpoint:
         url = urlsplit(endpoint)
         if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"}
@@ -78,7 +79,7 @@ def local_server(log_path, endpoint, model_name):
     args = [str(executable), "-m", str(MODEL), "--mmproj", str(PROJECTOR), "-ngl", "99",
             "-c", str(4096*int(slots)), "--parallel", slots, "--host", "127.0.0.1", "--port", str(port),
             "--alias", MODEL_NAME, "--no-webui", "--no-warmup",
-            "--device", "CUDA0", "--image-max-tokens", "384"]
+            "--device", "CUDA0", "--image-max-tokens", str(image_tokens)]
     env = dict(os.environ, GGML_CUDA_DISABLE_GRAPHS="1")
     if executable == SIGNED_SERVER:
         cuda = executable.parent / "cuda_v12"
@@ -229,7 +230,7 @@ def classify(complete,jpeg,labels,telemetry,previous,wide_text):
 def deterministic_direction(shot,group,*,safe=False):
     face = bool(group and "class_id" not in group[0])
     speaking = face and float(np.median([d["score"] for d in group]))>=.72
-    title = bool(shot.get("has_wide_text"))
+    title = confirmed_wide_text(shot)
     offscreen = shot.get("has_voiceover")
     intent = ("title_or_text" if title else "dialogue_speaker" if speaking and not offscreen
               else "silent_reaction" if face else "action_focus" if group else "establishing_wide")
@@ -364,17 +365,22 @@ def framing_candidates(entry,shot,plan,fps):
     ratio = h*9/16/w
     for key,candidate,zoom in ((alternate,b,1.24),(chosen,c,1.)):
         group = [d for d in groups.get(key,[]) if entry["start"]<=d["frame"]<=entry["end"]]
-        solve_entry(candidate,shot,group,ratio,fps,plan["style"],{"zoom":zoom})
+        solve_entry(candidate,shot,group,ratio,fps,plan["style"],{"zoom":1. if key and key[0]=="faces" else zoom})
         measure(candidate,shot,plan)
-    d.update(mode="blur_fit",x=.5,y=.5,zoom=1.)
-    measure(d,shot,plan)
-    return {"A":entry,"B":b,"C":c,"D":d}
+    options = {"A":entry,"B":b,"C":c}
+    if full_width_reason(shot,ratio):
+        d.update(mode="blur_fit",x=.5,y=.5,zoom=1.)
+        measure(d,shot,plan)
+        options["D"] = d
+    return options
 
 
 def apply_critique(entry,options,decision):
     if decision.choice=="A":
         return "passed"
     candidate = options[decision.choice]
+    if candidate.get("clip_rate",0)>entry.get("clip_rate",0):
+        return "rejected"
     before = CRITIQUE_FLAGS.intersection(entry["qc_flags"])
     after = CRITIQUE_FLAGS.intersection(candidate["qc_flags"])
     coverage = candidate.get("subject_coverage_ratio",0)

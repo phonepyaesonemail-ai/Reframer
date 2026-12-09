@@ -65,13 +65,26 @@ Common modes:
 - `--studio`: Open the native WebView2 desktop Studio on an analyzed plan
 - `--serve-ui`: Serve the Studio UI over HTTP on `0.0.0.0:8000`
 - `--render-only`: Re-render `1080x1920` MP4 from the finalized `work/<name>/reframe_plan.json`
+- `--replace-baseline`: Activate the newly planned AI cut and save a one-time backup of the previous active plan
 - `--style {cinema_balanced,dynamic_action,dialogue_tight,documentary_steady}`
 - `--quality {mezzanine,high}` or `--lossless`
 - `--director-endpoint http://127.0.0.1:8080/v1 --director-model Qwen3-VL-8B-Instruct`
 - Batch mode: pass a folder to `--input` (e.g., `--input input`)
 
+## AI Shot Editor
+
+Press **E** in Studio to describe an edit. The Source and Program monitors show the staged framing while you play or scrub. **Enter** accepts the proposal as one undoable edit. **Esc** discards it. When a requested object needs a tracking seed, click it on the Source monitor.
+
+Commands such as `no zoom`, `nudge left`, and `unmerge` run locally. Visual requests start the bundled Qwen3-VL model on demand. The model shuts down after five minutes of inactivity, and Studio releases its model and tracker before starting an export.
+
 ## Running Unit Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests\test_schemas.py tests\test_checkpoint.py tests\test_framing.py tests\test_reverse_angles.py tests\test_video_io.py
+```
+
+The local integration checks use the analyzed 120-second `input/test_15m.mp4` excerpt and the built Studio.
+
+```powershell
+.\.venv\Scripts\python.exe -m tests.test_ai_editor --baseline --live --native --warm-track
 ```
