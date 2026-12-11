@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from .face_alignment import aligned_chip, detect_landmarks
+from .gpu_check import HardwareError
 
 
 class CastMemory:
@@ -22,14 +23,17 @@ class CastMemory:
         options = ort.SessionOptions()
         options.intra_op_num_threads = 4
         options.log_severity_level = 3
-        providers = ["CPUExecutionProvider"]
-        if "CUDAExecutionProvider" in ort.get_available_providers():
-            if hasattr(ort,"preload_dlls"):
-                ort.preload_dlls()
-            providers.insert(0,("CUDAExecutionProvider",{"gpu_mem_limit":1536*1024**2,
-                                                        "arena_extend_strategy":"kSameAsRequested"}))
+        error = "ArcFace requires the CUDA ONNX Runtime provider. Run setup.ps1 and check the NVIDIA driver."
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise HardwareError(error)
+        ort.preload_dlls()
+        providers = [("CUDAExecutionProvider",{"gpu_mem_limit":1536*1024**2,
+                                               "arena_extend_strategy":"kSameAsRequested"})]
         self.net = ort.InferenceSession(str(weight),sess_options=options,providers=providers)
-        print(f"ArcFace provider {self.net.get_providers()[0]}",flush=True)
+        self.net.disable_fallback()
+        if self.net.get_providers()[0]!="CUDAExecutionProvider":
+            raise HardwareError(error)
+        print("ArcFace provider CUDAExecutionProvider",flush=True)
         self.input = self.net.get_inputs()[0].name
         self.landmarks = cv2.FaceDetectorYN.create(str(root/"yunet.onnx"),"",(128,128),.55)
         self.fps = fps

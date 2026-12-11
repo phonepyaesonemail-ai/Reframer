@@ -13,6 +13,8 @@ from python_speech_features import mfcc
 from scipy.io import wavfile
 
 from .geometry import crop_active
+from .gpu_check import (ANALYSIS_FREE_MIB, InsufficientVRAM, batch_size, free_memory_mib,
+                        is_memory_error, release_memory)
 from .vad import speech_analysis, waveform
 from .face_alignment import aligned_chip, detect_landmarks
 from .video_io import FrameReader
@@ -76,14 +78,34 @@ def boxed_tracks(images, detector, *, imgsz=640, threshold=.10, step=1):
     if imgsz==960:
         tracker.args.track_high_thresh = .19
         tracker.args.new_track_thresh = .20
+    size = batch_size(free_memory_mib(),16,8192)
+    pending = []
     index = 0
-    while batch := list(islice(images, 16)):
-        results = detector.predict(batch, batch=16, device=0, half=True, imgsz=imgsz,
-                                   conf=threshold, verbose=False)
-        for frame, result in zip(batch, results):
-            boxes = tracker.update(result.boxes.cpu().numpy())
-            yield index, frame, boxes
-            index += step
+    while True:
+        if len(pending)<size:
+            pending.extend(islice(images,size-len(pending)))
+        if not pending:
+            break
+        frames = pending[:size]
+        try:
+            results = detector.predict(frames,batch=size,device=0,half=True,imgsz=imgsz,
+                                       conf=threshold,verbose=False)
+        except RuntimeError as exc:
+            if not is_memory_error(exc):
+                raise
+            if len(frames)==1:
+                raise InsufficientVRAM("face and object detection",free_memory_mib(),
+                                       ANALYSIS_FREE_MIB,allocation_failed=True) from exc
+        else:
+            for frame,result in zip(frames,results,strict=True):
+                boxes = tracker.update(result.boxes.cpu().numpy())
+                yield index,frame,boxes
+                index += step
+            del pending[:len(frames)]
+            del results, result
+            continue
+        size = max(1,len(frames)//2)
+        release_memory()
 
 
 def continuous_scores(chips,audio,speaker):

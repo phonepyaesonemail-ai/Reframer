@@ -10,6 +10,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage
 
+from .gpu_check import (ANALYSIS_FREE_MIB, HardwareError, InsufficientVRAM, batch_size,
+                        free_memory_mib, is_memory_error, require_free)
+
 MODEL_ROOT = Path("third_party/models")
 RATE = 16000
 
@@ -65,24 +68,24 @@ def dialogue_intervals(samples,intervals):
     return result
 
 
-def whisper_words(samples, intervals, device):
+def whisper_words(samples, intervals, batch):
     import torch
     from faster_whisper import BatchedInferencePipeline, WhisperModel
 
     model_dir = MODEL_ROOT/"whisper-base"
     if not (model_dir/"model.bin").is_file():
         raise FileNotFoundError("Run python -m pipeline.fetch_models to provision Whisper")
-    if os.name=="nt" and device=="cuda":
+    if os.name=="nt":
         dll = (Path(torch.__file__).parent/"lib").resolve()
         os.environ["PATH"] = str(dll)+os.pathsep+os.environ.get("PATH","")
-    model = WhisperModel(str(model_dir),device=device,compute_type="float16" if device=="cuda" else "int8",
+    model = WhisperModel(str(model_dir),device="cuda",compute_type="float16",
                          cpu_threads=6,local_files_only=True)
     chunks = []
     for start,end in intervals:
         for a in range(start,end,25*RATE):
             chunks.append(dict(start=a/RATE,end=min(end,a+25*RATE)/RATE))
     segments,_ = BatchedInferencePipeline(model).transcribe(samples,clip_timestamps=chunks,
-        vad_filter=False,word_timestamps=True,beam_size=1,batch_size=12 if device=="cuda" else 4,
+        vad_filter=False,word_timestamps=True,beam_size=1,batch_size=batch,
         condition_on_previous_text=False)
     return [dict(start=w.start,end=w.end,text=w.word.strip(),confidence=w.probability)
             for segment in segments for w in segment.words or []
@@ -98,16 +101,21 @@ def transcribe(samples,intervals,folder):
         scratch = Path(scratch)
         np.save(scratch/"samples.npy",samples)
         save(scratch/"intervals.json",intervals)
-        for device in ("cuda","cpu"):
-            result = subprocess.run([sys.executable,"-m","pipeline.vad",str(scratch),device],
+        free = require_free("Whisper CUDA transcription",ANALYSIS_FREE_MIB)
+        batch = batch_size(free,12,8192)
+        while True:
+            result = subprocess.run([sys.executable,"-m","pipeline.vad",str(scratch),str(batch)],
                                     capture_output=True)
             if result.returncode==0:
-                return read(scratch/"words.json"),device
+                return read(scratch/"words.json"),"cuda"
             message = result.stderr.decode(errors="replace").strip()
-            if device=="cpu":
-                raise RuntimeError(f"Whisper CPU worker failed ({result.returncode}): {message}")
-            print(f"Whisper CUDA worker exited ({result.returncode}). Retrying on CPU. {message[-500:]}",
-                  flush=True)
+            if not is_memory_error(message):
+                raise HardwareError(f"Whisper CUDA worker failed ({result.returncode}). Check the NVIDIA "
+                                    f"driver and run setup.ps1. {message[-1000:]}")
+            if batch==1:
+                raise InsufficientVRAM("Whisper CUDA transcription",free_memory_mib(),
+                                       ANALYSIS_FREE_MIB,allocation_failed=True)
+            batch = max(1,batch//2)
 
 
 def speaker_embeddings(samples, windows):
@@ -121,11 +129,12 @@ def speaker_embeddings(samples, windows):
     classifier = EncoderClassifier.from_hparams(source=str(root),savedir=str(root),
                                                  overrides={"pretrained_path":str(root)},
                                                  local_strategy=LocalStrategy.COPY,
-                                                 run_opts={"device":"cuda" if torch.cuda.is_available() else "cpu"})
+                                                 run_opts={"device":"cuda"})
     embeddings = []
+    size = batch_size(free_memory_mib(),32,8192)
     with torch.inference_mode():
-        for index in range(0,len(windows),32):
-            chunk = windows[index:index+32]
+        for index in range(0,len(windows),size):
+            chunk = windows[index:index+size]
             audio = np.stack([np.pad(samples[a:b],(0,19200-(b-a))) for a,b in chunk])
             length = torch.tensor([(b-a)/19200 for a,b in chunk])
             batch = classifier.encode_batch(torch.from_numpy(audio),length)
@@ -225,5 +234,5 @@ if __name__=="__main__":
     from .media import read, save
 
     scratch = Path(sys.argv[1])
-    output = whisper_words(np.load(scratch/"samples.npy"),read(scratch/"intervals.json"),sys.argv[2])
+    output = whisper_words(np.load(scratch/"samples.npy"),read(scratch/"intervals.json"),int(sys.argv[2]))
     save(scratch/"words.json",output)

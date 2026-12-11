@@ -15,8 +15,11 @@ def require_build():
 def launch(path, *, verify=False):
     import webview
 
-    require_build()
     app=create_app(path)
+    if not app.state.hardware_error:
+        require_build()
+    elif verify:
+        raise RuntimeError(app.state.hardware_error)
     listener=socket.socket()
     listener.bind(("127.0.0.1",0))
     listener.listen()
@@ -82,7 +85,7 @@ def launch(path, *, verify=False):
                     })()""")]
             finally:
                 window.destroy()
-        profile=app.state.project.work/"webview2"
+        profile=path.parent/"webview2"
         profile.mkdir(exist_ok=True)
         webview.start(check if verify else None,gui="edgechromium",private_mode=False,
                       storage_path=str(profile.resolve()))

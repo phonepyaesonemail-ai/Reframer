@@ -17,7 +17,10 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .intelligence import sampled_frames
+from .fetch_models import llama_bundle
 from .geometry import active_rect, composed_frame, framing_boxes
+from .gpu_check import (DIRECTOR_EXTRA_SLOT_MIB, DIRECTOR_FREE_MIB, HardwareError,
+                        InsufficientVRAM, director_cuda_version, is_memory_error, release_memory, require_free)
 from .planner import full_width_reason, solve_entry
 from .text_guard import confirmed_wide_text
 from .qc import CRITIQUE_FLAGS, apply_tags, measure
@@ -47,6 +50,10 @@ class Critique(BaseModel):
     reason: str = Field(min_length=1,max_length=180)
 
 
+class DirectorUnavailable(HardwareError):
+    """A required Qwen inference could not be served."""
+
+
 def request(base, path, payload=None, timeout=120):
     data = None if payload is None else json.dumps(payload).encode()
     opener = build_opener(ProxyHandler({}))
@@ -57,6 +64,8 @@ def request(base, path, payload=None, timeout=120):
 
 @contextmanager
 def local_server(log_path, endpoint, model_name, *, image_tokens=384, startup_timeout=180):
+    if model_name!=MODEL_NAME:
+        raise DirectorUnavailable(f"Reframer requires {MODEL_NAME} for full-quality editorial analysis.")
     if endpoint:
         url = urlsplit(endpoint)
         if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"}
@@ -66,11 +75,13 @@ def local_server(log_path, endpoint, model_name, *, image_tokens=384, startup_ti
         yield base, model_name
         return
 
-    runtime = Path("third_party/runtime/llama")
-    executable = (SIGNED_SERVER if SIGNED_SERVER.is_file() else
+    cuda_version = director_cuda_version()
+    runtime = llama_bundle(cuda_version)
+    executable = (SIGNED_SERVER if cuda_version=="12.4" and SIGNED_SERVER.is_file() else
                   next(iter(sorted(runtime.rglob("llama-server.exe"))), None))
     if not executable or not MODEL.is_file() or not PROJECTOR.is_file():
-        raise FileNotFoundError("Local CUDA llama-server, Qwen GGUF and vision projector are required")
+        raise DirectorUnavailable(f"Local llama-server for CUDA {cuda_version}, {MODEL_NAME} and its "
+                                  "vision projector are required. Run setup.ps1 to install them.")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -78,7 +89,12 @@ def local_server(log_path, endpoint, model_name, *, image_tokens=384, startup_ti
     slots = os.environ.get("REFRAMER_DIRECTOR_PARALLEL","1")
     if slots not in {"1","2"}:
         raise ValueError("REFRAMER_DIRECTOR_PARALLEL must be 1 or 2")
+    required = DIRECTOR_FREE_MIB+(int(slots)-1)*DIRECTOR_EXTRA_SLOT_MIB
+    stage = f"{MODEL_NAME} AI Director"
+    release_memory()
+    free = require_free(stage,required)
     args = [str(executable), "-m", str(MODEL), "--mmproj", str(PROJECTOR), "-ngl", "99",
+            "--fit", "off", "--mmproj-offload",
             "-c", str(4096*int(slots)), "--parallel", slots, "--host", "127.0.0.1", "--port", str(port),
             "--alias", MODEL_NAME, "--no-webui", "--no-warmup",
             "--device", "CUDA0", "--image-max-tokens", str(image_tokens)]
@@ -116,15 +132,20 @@ def local_server(log_path, endpoint, model_name, *, image_tokens=384, startup_ti
     prefer = os.environ.get("REFRAMER_FLASH_ATTENTION","on")
     if prefer not in {"on","off"}:
         raise ValueError("REFRAMER_FLASH_ATTENTION must be on or off")
-    with log_path.open("wb") as log,ExitStack() as stack:
+    with log_path.open("w+b") as log,ExitStack() as stack:
         for flash in dict.fromkeys((prefer,"off")):
+            offset = log.seek(0,os.SEEK_END)
             try:
                 stack.enter_context(launch(flash,log))
                 print(f"Director server ready with flash attention {flash}",flush=True)
                 break
-            except (RuntimeError,TimeoutError):
+            except (OSError,RuntimeError) as exc:
+                log.seek(offset)
+                if is_memory_error(log.read().decode(errors="replace")):
+                    raise InsufficientVRAM(stage,free,required,allocation_failed=True) from exc
                 if flash=="off":
-                    raise
+                    raise DirectorUnavailable(f"{stage} could not start with its CUDA {cuda_version} "
+                                              f"runtime. Check the NVIDIA driver. {exc}") from exc
                 print("Director server could not start with flash attention. Retrying with it off.",flush=True)
         yield base,MODEL_NAME
 
@@ -133,11 +154,14 @@ def local_server(log_path, endpoint, model_name, *, image_tokens=384, startup_ti
 def inference_backend(log_path, endpoint, model_name):
     with local_server(log_path, endpoint, model_name) as (base, model):
         def complete(messages, schema):
-            return request(base, "/v1/chat/completions", {
-                "model": model, "temperature": 0, "max_tokens": 310, "cache_prompt":True,
-                "response_format": {"type": "json_schema", "json_schema": {
-                    "name": "shot_direction", "strict": True, "schema": schema}},
-                "messages": [{"role":"system","content":SYSTEM_PROMPT},*messages]})
+            try:
+                return request(base, "/v1/chat/completions", {
+                    "model": model, "temperature": 0, "max_tokens": 310, "cache_prompt":True,
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "shot_direction", "strict": True, "schema": schema}},
+                    "messages": [{"role":"system","content":SYSTEM_PROMPT},*messages]})
+            except (URLError,TimeoutError,ConnectionError) as exc:
+                raise DirectorUnavailable(f"{MODEL_NAME} inference failed. See {log_path}. {exc}") from exc
 
         yield complete
 
@@ -482,6 +506,8 @@ def critique(plan,tracks,tmp,log_path,endpoint=None,model_name=MODEL_NAME,backen
                     summary["applied"] += 1
                 else:
                     summary[apply_critique(entry,options,decision)] += 1
+            except HardwareError:
+                raise
             except (URLError,TimeoutError,ValidationError,ValueError,KeyError,IndexError,RuntimeError) as exc:
                 entry["critique_error"] = str(exc)
                 summary["errors"] += 1

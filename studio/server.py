@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager, contextmanager
 from fractions import Fraction
 from hashlib import sha256
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -14,11 +15,12 @@ from urllib.error import URLError
 
 import cv2
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from pipeline.ai_editor import EditUnavailable, HandoffClickTrack, ResidentEditor, execute, fast_path, story_frame
+from pipeline.gpu_check import EXPORT_FREE_MIB, TRACKING_FREE_MIB, HardwareError, gpu_stage, preflight
 from pipeline.media import gpu_samples, peak_device, read, save
 from pipeline.export_size import estimate, observed_size
 from pipeline.geometry import compose, recover_detail
@@ -107,6 +109,28 @@ def plan_lock(path):
                 fcntl.flock(stream,fcntl.LOCK_UN)
 
 
+class StudioGPUManager:
+    def __init__(self):
+        self.lock = Lock()
+        self.tracker = TrackerWorker()
+        self.editor = ResidentEditor(self.lock)
+
+    @contextmanager
+    def encoding(self, stage):
+        self.editor.close()
+        try:
+            self.tracker.begin_export()
+            with gpu_stage(stage,EXPORT_FREE_MIB):
+                yield
+        finally:
+            self.tracker.end_export()
+
+    def close(self):
+        with self.lock:
+            self.editor.close()
+            self.tracker.close()
+
+
 class StudioProject:
     def __init__(self, path):
         self.path = Path(path)
@@ -117,9 +141,7 @@ class StudioProject:
         self.thumb_lock = Lock()
         self.read_lock = Lock()
         self.readers = {}
-        self.tracker = None
         self.gpu = None
-        self.editor = None
         self.ai_phases = {}
         self.closed = Event()
         self.media = {"proxy":"pending","waveform":"pending"}
@@ -151,11 +173,16 @@ class StudioProject:
         self.background(self.build_waveform)
         if self.tracks and self.tracks.get("version",1)>=5:
             def warm():
-                with self.gpu:
-                    if not self.closed.is_set() and not self.editor.server:
-                        future = self.tracker.warm()
-                        if future:
-                            future.result()
+                with self.gpu.lock:
+                    if self.closed.is_set() or self.gpu.editor.server:
+                        return
+                    try:
+                        with gpu_stage("Studio tracking",TRACKING_FREE_MIB):
+                            future = self.gpu.tracker.warm()
+                            if future:
+                                future.result()
+                    except HardwareError as exc:
+                        self.media["tracking_error"] = str(exc)
             self.background(warm)
 
     def read_frame(self,path,frame,kind,*,pixel_format="bgr24"):
@@ -189,9 +216,7 @@ class StudioProject:
                         "-vf","scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
                         "-c:v","h264_nvenc","-preset","p1","-rc","vbr","-cq","23","-g","12","-bf","0",
                         "-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-movflags","+faststart",partial]
-                    with self.gpu:
-                        self.editor.close()
-                        self.tracker.evict()
+                    with self.gpu.lock,self.gpu.encoding("Studio NVENC preview"):
                         try:
                             run_ffmpeg([*args[:2],"-hwaccel","cuda",*args[2:]],temp,self.closed)
                         except RuntimeError:
@@ -297,25 +322,21 @@ class StudioProject:
             with self.lock:
                 self.job["estimate"] = observed_size(prediction,done,total,size)
         try:
-            while not self.gpu.acquire(timeout=.10):
+            while not self.gpu.lock.acquire(timeout=.10):
                 if cancel.is_set():
                     raise RenderCancelled()
             try:
                 if cancel.is_set():
                     raise RenderCancelled()
-                self.editor.close()
-                try:
-                    self.tracker.begin_export()
+                with self.gpu.encoding("Studio NVENC export"):
                     if cancel.is_set():
                         raise RenderCancelled()
                     with gpu_samples(self.work,filename="studio_export_gpu.csv"):
                         backend = render(plan,output,options.normalize_audio,progress,cancel,options.quality,
                                          sharpen_zoom=options.sharpen_zoom,observed=observed,
                                          overwrite=options.overwrite)
-                finally:
-                    self.tracker.end_export()
             finally:
-                self.gpu.release()
+                self.gpu.lock.release()
             size = output.stat().st_size
             status={"state":"complete","percent":100,"eta":0,"backend":backend,
                     "output":str(output.absolute()),
@@ -459,15 +480,31 @@ def preserve_edits(previous, fresh):
 
 
 def create_app(path, *, project=None):
+    try:
+        preflight("Studio startup")
+    except HardwareError as exc:
+        message = str(exc)
+        print(message,flush=True)
+        app = FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+        app.state.hardware_error = message
+
+        @app.api_route("/{path:path}",methods=["GET","POST","PUT","PATCH","DELETE","HEAD"])
+        async def hardware_error(path: str):
+            if path.startswith("api/"):
+                return JSONResponse({"detail":message},status_code=503)
+            return HTMLResponse(f"""<!doctype html><html lang="en"><meta charset="utf-8">
+                <meta name="viewport" content="width=device-width,initial-scale=1">
+                <title>Reframer Studio Hardware Requirements</title>
+                <style>body{{background:#0b0d12;color:#f1f4fa;font:16px system-ui;margin:4rem auto;
+                max-width:44rem;padding:0 1.5rem}}p{{white-space:pre-line;line-height:1.6}}</style>
+                <main role="alert"><h1>Studio hardware requirements</h1>
+                <p>{escape(message)}</p></main></html>""",status_code=503)
+
+        return app
+
     initial = project or StudioProject(path)
-    tracker = TrackerWorker()
-    gpu = Lock()
-    editor = ResidentEditor(gpu)
-
-    def attach(project):
-        project.tracker,project.editor,project.gpu = tracker,editor,gpu
-
-    attach(initial)
+    gpu = StudioGPUManager()
+    initial.gpu = gpu
     opened = {initial.work.name:initial}
     access = Lock()
 
@@ -494,7 +531,7 @@ def create_app(path, *, project=None):
                 except (OSError,ValueError,KeyError) as exc:
                     raise HTTPException(422,"Cannot open project") from exc
                 opened[project] = candidate
-                attach(candidate)
+                candidate.gpu = gpu
                 candidate.prepare()
             return opened[project]
 
@@ -510,11 +547,10 @@ def create_app(path, *, project=None):
                 for worker in project.workers:
                     worker.join(timeout=3)
                 project.close_readers()
-            with gpu:
-                editor.close()
-                tracker.close()
+            gpu.close()
 
     app=FastAPI(lifespan=lifespan)
+    app.state.hardware_error=None
     app.state.project=initial
 
     @app.middleware("http")
@@ -600,12 +636,13 @@ def create_app(path, *, project=None):
         if project.media["proxy"]=="ready":
             source,origin = project.proxy,project.proxy_origin
         try:
-            with gpu:
+            with gpu.lock:
                 if project.job["state"] in {"running","cancelling"}:
                     raise RuntimeError("Object tracking is paused during export")
-                editor.close()
-                keyframes = tracker.track(source,entry,(edit.seed_t_norm,edit.seed_x_norm,edit.seed_y_norm),
-                                          plan,origin)
+                gpu.editor.close()
+                with gpu_stage("Studio tracking",TRACKING_FREE_MIB):
+                    keyframes = gpu.tracker.track(source,entry,(edit.seed_t_norm,edit.seed_x_norm,edit.seed_y_norm),
+                                                  plan,origin)
         except (RuntimeError,ValueError,OSError) as exc:
             raise HTTPException(422,str(exc)) from exc
         with project.lock, plan_lock(project.path):
@@ -664,15 +701,15 @@ def create_app(path, *, project=None):
                 image,context,labels = story_frame(plan,plan["entries"],row,edit.frame,project.signals,
                     lambda frame:project.read_frame(source,frame-origin,"ai-edit"),prompt=edit.prompt,panel=edit.panel)
                 status("Waiting for the GPU…")
-                if not gpu.acquire(timeout=6):
+                if not gpu.lock.acquire(timeout=6):
                     raise HTTPException(409,"The GPU is busy. Try the edit again after export or tracking finishes.")
                 try:
                     if project.job["state"] in {"running","cancelling"}:
                         raise HTTPException(409,"Visual AI editing is paused during export")
-                    tracker.evict()
-                    decision = editor.complete(project.work,image,context,edit.prompt,labels,status)
+                    gpu.tracker.evict()
+                    decision = gpu.editor.complete(project.work,image,context,edit.prompt,labels,status)
                 finally:
-                    gpu.release()
+                    gpu.lock.release()
             except (ValidationError, json.JSONDecodeError, KeyError, IndexError) as exc:
                 raise HTTPException(503,"The local AI Director returned an incomplete edit. Try a shorter request.") from exc
             except (URLError, OSError, TimeoutError, RuntimeError) as exc:

@@ -1,19 +1,23 @@
 """Provision all external weights, third-party repos, and runtimes inside the repository."""
 import argparse
 from pathlib import Path
-import shutil
 from shutil import copyfileobj
 import subprocess
 import sys
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
-from huggingface_hub import hf_hub_download, snapshot_download
+from .gpu_check import director_cuda_version
+from .media import bundled_tool
 
 ROOT = Path("third_party/models")
 RUNTIME = Path("third_party/runtime")
 YOLO = "https://github.com/ultralytics/assets/releases/download/v8.3.0/"
 LLAMA_BASE = "https://github.com/ggml-org/llama.cpp/releases/download/b12974/"
+
+
+def llama_bundle(version):
+    return RUNTIME / ("llama" if version=="12.4" else f"llama-cuda-{version}")
 
 
 def fetch(url, destination):
@@ -38,6 +42,8 @@ def fetch_zip(url, destination_dir, archive_path):
 
 def provision_models(*, skip_vlm=False, skip_cotracker=False):
     """Download all local model weights expected by the v6 pipeline."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
     ROOT.mkdir(parents=True, exist_ok=True)
     if not (ROOT / "whisper-base/model.bin").is_file():
         snapshot_download("Systran/faster-whisper-base", local_dir=ROOT / "whisper-base",
@@ -102,26 +108,29 @@ def provision_models(*, skip_vlm=False, skip_cotracker=False):
             torch.hub.load("facebookresearch/co-tracker", "cotracker3_online", trust_repo=True)
 
 
+def provision_ffmpeg():
+    if sys.platform=="win32" and not (bundled_tool("ffmpeg") and bundled_tool("ffprobe")):
+        fetch_zip("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                  RUNTIME / "ffmpeg", RUNTIME / "ffmpeg.zip")
+
+
 def provision_runtime():
     """Clone LR-ASD and provision local CUDA runtime tools on Windows."""
+    provision_ffmpeg()
     lr_asd = Path("third_party/LR-ASD")
     if not lr_asd.is_dir():
         subprocess.run(["git", "clone", "https://github.com/Junhua-Liao/LR-ASD.git", str(lr_asd)],
                        check=True)
 
-    ffmpeg_dir = RUNTIME / "ffmpeg"
-    has_ffmpeg = any(ffmpeg_dir.glob("*/bin/ffmpeg.exe")) or (
-        shutil.which("ffmpeg") and shutil.which("ffprobe"))
-    if not has_ffmpeg and sys.platform == "win32":
-        fetch_zip("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-                  ffmpeg_dir, RUNTIME / "ffmpeg.zip")
-
-    llama_dir = RUNTIME / "llama"
-    if sys.platform == "win32" and not any(llama_dir.rglob("llama-server.exe")):
-        fetch_zip(LLAMA_BASE + "llama-b12974-bin-win-cuda-12.4-x64.zip",
-                  llama_dir, llama_dir / "llama-b12974-bin-win-cuda-12.4-x64.zip")
-        fetch_zip(LLAMA_BASE + "cudart-llama-bin-win-cuda-12.4-x64.zip",
-                  llama_dir, llama_dir / "cudart-llama-bin-win-cuda-12.4-x64.zip")
+    if sys.platform=="win32":
+        version = director_cuda_version()
+        llama_dir = llama_bundle(version)
+        if not any(llama_dir.rglob("llama-server.exe")):
+            archive = f"llama-b12974-bin-win-cuda-{version}-x64.zip"
+            fetch_zip(LLAMA_BASE+archive,llama_dir,llama_dir/archive)
+        if not any(llama_dir.rglob(f"cublas64_{version.split('.')[0]}.dll")):
+            archive = f"cudart-llama-bin-win-cuda-{version}-x64.zip"
+            fetch_zip(LLAMA_BASE+archive,llama_dir,llama_dir/archive)
 
 
 def main():
@@ -130,11 +139,17 @@ def main():
                         help="Install the isolated CUDA ONNX Runtime used by ArcFace")
     parser.add_argument("--with-runtime", action="store_true",
                         help="Also clone LR-ASD and provision Windows FFmpeg / llama-server binaries")
+    parser.add_argument("--ffmpeg-only", action="store_true",
+                        help="Provision bundled FFmpeg for the hardware preflight and exit")
     parser.add_argument("--skip-vlm", action="store_true",
                         help="Skip downloading Qwen3-VL-8B GGUF weights (use --director-endpoint)")
     parser.add_argument("--skip-cotracker", action="store_true",
                         help="Skip pre-caching CoTracker3 weights in torch-cache")
     options = parser.parse_args()
+
+    if options.ffmpeg_only:
+        provision_ffmpeg()
+        return
 
     provision_models(skip_vlm=options.skip_vlm, skip_cotracker=options.skip_cotracker)
     if options.with_runtime:

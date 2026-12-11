@@ -212,7 +212,7 @@ class ResidentEditor:
                 if self.server is None:
                     notify("Restarting local AI Director…" if attempt else "Starting local AI Director…")
                     self.server = self.stack.enter_context(local_server(
-                        Path(work)/"ai_editor.log",None,MODEL_NAME,image_tokens=448,startup_timeout=38))
+                        Path(work)/"ai_editor.log",None,MODEL_NAME,image_tokens=448))
                 base,model = self.server
                 notify("Thinking…")
                 payload = {
@@ -223,7 +223,7 @@ class ResidentEditor:
                         {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(image).decode()}},
                         {"type":"text","text":context+"\nEditorial request: "+prompt}]}]}
                 try:
-                    result = request(base,"/v1/chat/completions",payload,timeout=45)
+                    result = request(base,"/v1/chat/completions",payload,timeout=120)
                 except (URLError,ConnectionError,TimeoutError) as exc:
                     if isinstance(exc,HTTPError) and exc.code<500:
                         raise RuntimeError(f"Local AI Director rejected the request (HTTP {exc.code}).") from exc

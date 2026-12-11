@@ -7,9 +7,14 @@ from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-def tool(name):
+def bundled_tool(name):
     bundles = sorted(Path("third_party/runtime/ffmpeg").glob(f"*/bin/{name}.exe"))
-    return str(bundles[0]) if bundles else shutil.which(name) or name
+    return bundles[0] if bundles else None
+
+
+def tool(name):
+    bundle = bundled_tool(name)
+    return str(bundle) if bundle else shutil.which(name) or name
 
 
 def ff(args, **kwargs):

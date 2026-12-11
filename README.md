@@ -13,8 +13,8 @@ Local, GPU-accelerated **16:9 to 9:16 vertical cinema reframing pipeline** and *
 
 ## Requirements
 
-- Windows 11 (x64) with an NVIDIA GPU (tested on RTX 4070 12 GB) and recent CUDA driver
-- Python 3.11+
+- Windows 11 x64, a current NVIDIA driver, and a CUDA GPU with compute capability **7.5 or higher**, **8 GiB of dedicated VRAM** and working **H.264 NVENC**. **12 GiB or more** is recommended. The hardware gate targets eligible RTX 20, 30, 40 and 50 series cards. The RTX 4070 12 GB is the local verification baseline.
+- 64-bit CPython **3.11 or 3.12** for the pinned Windows CUDA dependency stack.
 - Git
 - Node.js 20+ (with `npm`)
 
@@ -29,7 +29,15 @@ git checkout v6-apex-cinema
 .\setup.ps1
 ```
 
-Pass `-SkipVLM` if you plan to supply an external OpenAI-compatible VLM server with `--director-endpoint`.
+If a different Python version is on PATH, use `.\setup.ps1 -Python <path-to-python-3.11-or-3.12>`. Move an incompatible `.venv` aside before rerunning setup.
+
+Setup, CLI, and Studio check the active NVIDIA device and driver, run a CUDA tensor operation, and encode two 1080×1920 H.264 frames with the bundled FFmpeg. Reframer reports total and free VRAM in MiB. An 8 GiB board can report slightly less than 8,192 MiB after driver reservations.
+
+Analysis requires at least 3,072 MiB free, Studio tracking 2,048 MiB, and NVENC export 1,024 MiB. The local Qwen3-VL-8B-Instruct Director requires 6,656 MiB free for its default single inference slot. Close other GPU-heavy apps if a stage reports insufficient free memory. Reframer adjusts independent inference batch sizes while using the same models, precision, prompts, tracking settings, and export presets. Qwen runs with full GPU layer offload.
+
+On RTX 50 series, setup installs the Blackwell-compatible CUDA 13.5 build of the same llama.cpp release. Use a current NVIDIA driver that supports that runtime. PyTorch uses the pinned CUDA 12.8 wheels across GPU generations.
+
+The first analysis under this hardware policy builds a new checkpoint so results from earlier CPU fallbacks are excluded.
 
 ### Manual Setup
 
@@ -50,6 +58,7 @@ Pass `-SkipVLM` if you plan to supply an external OpenAI-compatible VLM server w
 3. Provision all local model weights, `third_party/LR-ASD`, `onnxruntime-gpu`, FFmpeg, and CUDA `llama-server.exe`:
    ```powershell
    python -m pipeline.fetch_models --cuda-runtime --with-runtime
+   python -m pipeline.gpu_check
    ```
 4. Place source `.mp4` / `.mov` / `.mkv` files inside `input/`.
 
@@ -68,7 +77,7 @@ Common modes:
 - `--replace-baseline`: Activate the newly planned AI cut and save a one-time backup of the previous active plan
 - `--style {cinema_balanced,dynamic_action,dialogue_tight,documentary_steady}`
 - `--quality {mezzanine,high}` or `--lossless`
-- `--director-endpoint http://127.0.0.1:8080/v1 --director-model Qwen3-VL-8B-Instruct`
+- `--director-endpoint http://127.0.0.1:8080/v1`: Use an existing local server hosting the same Qwen3-VL-8B-Instruct model.
 - Batch mode: pass a folder to `--input` (e.g., `--input input`)
 
 ## AI Shot Editor
@@ -80,7 +89,7 @@ Commands such as `no zoom`, `nudge left`, and `unmerge` run locally. Visual requ
 ## Running Unit Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests\test_schemas.py tests\test_checkpoint.py tests\test_framing.py tests\test_reverse_angles.py tests\test_video_io.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
 The local integration checks use the analyzed 120-second `input/test_15m.mp4` excerpt and the built Studio.

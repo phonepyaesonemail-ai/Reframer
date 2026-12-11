@@ -1,5 +1,4 @@
 import argparse
-import gc
 import json
 import os
 import sys
@@ -8,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
+from pipeline.gpu_check import ANALYSIS_FREE_MIB, EXPORT_FREE_MIB, HardwareError, gpu_stage, preflight
 from pipeline.media import gpu_samples, peak_device, read, save
 from pipeline.schemas import RunReport
 from pipeline.timeline import frame_count
@@ -77,16 +77,12 @@ def run(source, options):
         from pipeline.schemas import QCReport, plan_contract, tracks_contract
         from pipeline.shots import detect
 
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA-enabled PyTorch and a supported NVIDIA GPU are required")
-        print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}, "
-              f"{torch.cuda.get_device_name(0)}",flush=True)
-        torch.cuda.set_per_process_memory_fraction(.72)
         torch.cuda.reset_peak_memory_stats()
         checkpoint = Checkpoint(work,source,options.start,options.duration,
                                 resume=options.resume and not options.force_reanalyze,
                                 clean=options.clean_cache,
-                                settings={"director":options.director_model,"endpoint":options.director_endpoint})
+                                settings={"director":options.director_model,"endpoint":options.director_endpoint,
+                                          "gpu_policy":"strict"})
         folder = checkpoint.folder
         with gpu_samples(work), ExitStack() as director_stack:
             director_backend = None
@@ -99,11 +95,10 @@ def run(source, options):
                 return director_backend(messages,schema)
 
             def stage(name,step,*,artifact=None,required=()):
-                try:
-                    return checkpoint.stage(timings,name,step,artifact=artifact,required=required)
-                finally:
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                def execute():
+                    with gpu_stage(name.replace("_"," "),ANALYSIS_FREE_MIB):
+                        return step()
+                return checkpoint.stage(timings,name,execute,artifact=artifact,required=required)
 
             meta = stage("ingest",lambda:ingest_proxies(source,options.start,options.duration,folder),
                          required=[folder/name for name in ("frames.rgb","proxy.mp4","edit_proxy.mp4")])
@@ -232,8 +227,9 @@ def run(source, options):
         capture = gpu_samples(work,append=True) if version>=5 else nullcontext()
         with capture:
             def export():
-                backend = render(plan,output,options.normalize_audio,quality=quality,
-                                 sharpen_zoom=options.sharpen_zoom,overwrite=not options.output or options.overwrite)
+                with gpu_stage("NVENC export",EXPORT_FREE_MIB):
+                    backend = render(plan,output,options.normalize_audio,quality=quality,
+                                     sharpen_zoom=options.sharpen_zoom,overwrite=not options.output or options.overwrite)
                 stat = output.stat()
                 return {"backend":backend,"bytes":stat.st_size,"mtime_ns":stat.st_mtime_ns}
 
@@ -296,8 +292,8 @@ def main():
     parser.add_argument("--replace-baseline",action="store_true",
                         help="Back up the active plan once and replace it with the new AI baseline")
     parser.add_argument("--director-endpoint", help="Alternate loopback OpenAI-compatible VLM server")
-    parser.add_argument("--director-model", default="Qwen3-VL-8B-Instruct",
-                        help="Model name for an alternate director server")
+    parser.add_argument("--director-model", choices=("Qwen3-VL-8B-Instruct",), default="Qwen3-VL-8B-Instruct",
+                        help="Required model name for an alternate Director server")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--analyze-only", action="store_true")
     modes.add_argument("--render-only", action="store_true")
@@ -332,7 +328,6 @@ def main():
         return
     if options.serve_ui:
         import uvicorn
-        from studio.launcher import require_build
         from studio.server import create_app
 
         if len(sources)!=1:
@@ -340,9 +335,15 @@ def main():
         path=Path("work")/sources[0].stem/"reframe_plan.json"
         if not path.is_file() or read(path).get("version",1)<3:
             parser.error("Run analysis before serving Studio")
-        require_build()
-        uvicorn.run(create_app(path),host="0.0.0.0",port=8000)
+        app = create_app(path)
+        if not app.state.hardware_error:
+            from studio.launcher import require_build
+
+            require_build()
+        uvicorn.run(app,host="0.0.0.0",port=8000)
         return
+    preflight("NVENC export" if options.render_only else "analysis",
+              EXPORT_FREE_MIB if options.render_only else ANALYSIS_FREE_MIB)
     config = Path("third_party/runtime/ultralytics")
     config.mkdir(parents=True, exist_ok=True)
     os.environ["YOLO_CONFIG_DIR"] = str(config)
@@ -378,4 +379,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except HardwareError as exc:
+        raise SystemExit(str(exc)) from None
