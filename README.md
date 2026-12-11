@@ -2,6 +2,12 @@
 
 Local, GPU-accelerated **16:9 to 9:16 vertical cinema reframing pipeline** and **desktop/LAN review Studio** for Windows 11 + NVIDIA CUDA GPUs.
 
+## License & Third-Party Models
+
+Reframer source code is free and open source under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). This is compatible with the AGPL-3.0 terms for Ultralytics YOLO11. [Ultralytics license](https://github.com/ultralytics/ultralytics/blob/main/LICENSE)
+
+`setup.ps1` downloads third-party pretrained weights under separate terms. CoTracker3 uses CC BY-NC 4.0, and InsightFace `buffalo_l` is limited to non-commercial research. The default setup is intended for personal, educational, and non-commercial open-source use within those terms. Commercial deployments must replace the restricted components or obtain separate commercial licenses. [Third-party licenses](THIRD_PARTY_LICENSES.md)
+
 ## Architecture
 
 1. **Single-Pass Ingest (`pipeline/ingest.py`)** — NVDEC/FFmpeg decode into a low-res tap (`frames.rgb`), 720p `edit_proxy.mp4`, 25 fps analysis `proxy.mp4`, and `mix.wav`.
@@ -13,8 +19,8 @@ Local, GPU-accelerated **16:9 to 9:16 vertical cinema reframing pipeline** and *
 
 ## Requirements
 
-- Windows 11 x64, a current NVIDIA driver, and a CUDA GPU with compute capability **7.5 or higher**, **8 GiB of dedicated VRAM** and working **H.264 NVENC**. **12 GiB or more** is recommended. The hardware gate targets eligible RTX 20, 30, 40 and 50 series cards. The RTX 4070 12 GB is the local verification baseline.
-- 64-bit CPython **3.11 or 3.12** for the pinned Windows CUDA dependency stack.
+- Windows 11 x64 and 64-bit CPython **3.11 or 3.12** for the pinned Windows CUDA dependency stack.
+- NVIDIA RTX GPU with compute capability **7.5 or higher**, at least **8 GiB of dedicated VRAM**, a current NVIDIA driver, and working **H.264 NVENC**. **12 GiB or more** is recommended. Eligible RTX 20, 30, 40, and 50 series cards are the compatibility target. Physical end-to-end verification so far has been performed on an **RTX 4070 12 GB**.
 - Git
 - Node.js 20+ (with `npm`)
 
